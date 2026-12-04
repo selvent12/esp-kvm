@@ -1,0 +1,106 @@
+# ESP-KVM
+
+Use one wireless keyboard and mouse with up to four computers. Nothing to install on the computers, and no cables between them.
+
+An ESP32-S3 reads the keyboard's and mouse's own USB receivers through a USB hub. It then appears to each computer as a standard Bluetooth LE keyboard and mouse. A keyboard shortcut picks which computer gets your input, and the LED color shows which one is active.
+
+```
+[Keyboard receiver] ─┐
+                     ├─ USB hub ─ ESP32-S3 ─ Bluetooth LE ─┬─ PC 1
+[Mouse receiver] ────┘                                     ├─ PC 2
+                                                           ├─ PC 3
+                                                           └─ PC 4
+```
+
+> **Status:** works day to day with two Windows laptops connected at the same time. Four computers at once, and macOS, Linux and phones, have not been tested yet.
+
+## Hardware
+
+| Part | Tested with |
+|---|---|
+| Board | YD-ESP32-S3 N16R8 (VCC-GND Studio, marked `YD-ESP32-23`), 16 MB flash, 8 MB PSRAM |
+| USB hub | Orico 4-port USB 3.0 hub with a USB-C plug, no power supply of its own |
+| Keyboard | Logitech Signature K650 with a Logitech Bolt receiver |
+| Mouse | Logitech G305 with its Lightspeed receiver |
+| Power | 5 V USB charger on the board's **COM** port |
+
+Other USB keyboards, mice and receivers may work, but the ESP32-S3 has only 8 USB channels. The hub and the two receivers above use all of them.
+
+### Soldering: one jumper
+
+The board's native **USB** port does not supply power by default, so the hub would stay off. Bridge the two pads of the **`USB-OTG`** jumper on the back of the board. Leave `IN-OUT` open. `RGB` only needs bridging if the LED does not light up.
+
+> [!WARNING]
+> With `USB-OTG` bridged, the 5 V lines of both USB-C ports are connected. **Never connect a computer or charger to the USB port.** Only the hub goes there, and power comes in through **COM**.
+
+Before plugging in the hub, use a multimeter to check that the jumper is not shorted to GND. Then power the board through COM and check that the jumper reads about 5 V.
+
+## Build and flash
+
+You need [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5.6/esp32s3/get-started/index.html) **v5.5.6**. Other versions may not build, because the firmware uses one internal NimBLE header.
+
+Connect the board's **COM** port to your computer. In an ESP-IDF terminal:
+
+```sh
+cd firmware
+idf.py build
+idf.py -p PORT flash monitor
+```
+
+Replace `PORT` with the board's serial port, for example `COM7` or `/dev/ttyACM0`.
+
+## Connect a computer
+
+1. Press **Ctrl+Alt+Shift+P** on the keyboard and release all keys. The LED blinks quickly in the color of the first free slot.
+2. To use a different slot, press the shortcut again until the LED shows the color you want.
+3. On the computer, add a Bluetooth device and choose **ESP-KVM**. You have 2 minutes.
+4. Type the PIN shown by the computer **on the keyboard connected to the ESP32**, then press Enter. You have about 30 seconds.
+
+The computer reconnects by itself from then on. Repeat these steps for each computer.
+
+## Use
+
+| Action | How |
+|---|---|
+| Switch computer | **Ctrl+Alt+Shift+1**, **2**, **3** or **4** |
+| Connect a new computer | **Ctrl+Alt+Shift+P** |
+| Erase the active slot | Hold **BOOT** for 3 seconds until the LED turns white, then release |
+| Erase all slots | Hold **BOOT** for 10 seconds until the LED blinks red and white, then release |
+
+After erasing a slot, also remove ESP-KVM from that computer's Bluetooth devices.
+
+If the active computer disconnects, input moves to another connected one. A computer that reconnects later does not take over.
+
+### LED
+
+| LED | Meaning |
+|---|---|
+| Green / blue / red / magenta | Slot 1 / 2 / 3 / 4 is active |
+| Slot color, blinking fast | Waiting for a new computer or its PIN |
+| White, blinking slowly | No computer connected |
+| Short yellow flash every 2 seconds | A receiver is missing from the hub |
+| Yellow, blinking fast | All slots are taken, so erase one first |
+
+## Settings
+
+The device name, colors, LED brightness, number of computers and button timings are in [`firmware/main/config.h`](firmware/main/config.h). If you use a single receiver, set `EXPECTED_RECEIVERS` to `1`.
+
+## Troubleshooting
+
+- **ESP-KVM is not in the Bluetooth list.** It only shows up in pairing mode. Press Ctrl+Alt+Shift+P first.
+- **No computer is connected and the keyboard does nothing.** Check that the hub is in the **USB** port and has power. `idf.py monitor` lists every receiver it finds.
+- **The computer was removed and will not pair again.** Start pairing mode, then add the device again. It keeps its old slot.
+- **The active computer sleeps, but input does not move to another one.** Some laptops stay connected over Bluetooth while asleep. Switch with the keyboard shortcut.
+- **The mouse stutters.** Move the board closer to the computer and away from USB 3.0 ports and hubs, which can interfere with 2.4 GHz radio.
+- **The mouse is less smooth on a newly added computer.** Turn that computer's Bluetooth off and on once. Windows applies the faster 7.5 ms interval the next time it connects.
+
+## How it works
+
+- **USB:** the firmware parses each receiver's HID report descriptor instead of assuming a fixed format. Vendor-specific interfaces stay closed to save USB channels.
+- **Mouse:** movement from a 1000 Hz mouse is added up and sent once per Bluetooth connection interval, just before the computer listens. No movement is lost, and reports do not queue up.
+- **Switching:** all keys and buttons are released on the old computer first, so nothing stays stuck. Switching shortcuts are not typed on any computer.
+- **Security:** new computers are accepted only in pairing mode and only with a PIN. Connections are encrypted, and keystrokes are never logged.
+
+## License
+
+[MIT](LICENSE). Not affiliated with Logitech or Espressif.

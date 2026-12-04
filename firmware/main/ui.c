@@ -1,0 +1,146 @@
+// BOOT button and RGB LED.
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "led_strip.h"
+#include "ble_hid.h"
+#include "config.h"
+#include "slots.h"
+#include "switcher.h"
+#include "ui.h"
+#include "usb_input.h"
+
+static const char *TAG = "UI";
+
+#define TICK_MS 20
+#define NOTICE_MS 2000
+
+typedef struct {
+    uint8_t r, g, b; // percent of LED_LEVEL
+} color_t;
+
+static const color_t SLOT_COLOR[MAX_HOSTS] = SLOT_COLORS;
+static const color_t OFF = {0, 0, 0}, WHITE = {50, 50, 50}, YELLOW = {100, 70, 0}, RED = {100, 0, 0};
+
+static int64_t s_full_until;   // pairing requested, but all slots are taken
+static int64_t s_erased_until; // confirmation after erasing
+
+static int64_t now_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+void ui_pairing_key(void)
+{
+    const int pairing = ble_hid_pairing_slot();
+    const int slot = slots_next_free(pairing >= 0 ? pairing : MAX_HOSTS - 1);
+    if (slot >= 0) {
+        ble_hid_pairing_start(slot);
+    } else {
+        s_full_until = now_ms() + NOTICE_MS;
+        ESP_LOGW(TAG, "All slots are taken; erase one with the button");
+    }
+}
+
+// Returns how long the button has been held (ms), 0 = released.
+static int poll_button(void)
+{
+    static int held;
+    if (gpio_get_level(BUTTON_GPIO) == 0) {
+        if (held == 0) {
+            ESP_LOGI(TAG, "Button pressed");
+        }
+        held += TICK_MS;
+        return held;
+    }
+    const int released = held;
+    held = 0;
+    if (released >= BUTTON_RESET_MS) {
+        ESP_LOGW(TAG, "Erasing all stored PCs");
+        ble_hid_forget_all();
+        s_erased_until = now_ms() + NOTICE_MS;
+    } else if (released >= BUTTON_ERASE_MS && switcher_active() >= 0) {
+        ble_hid_forget(switcher_active());
+        s_erased_until = now_ms() + NOTICE_MS;
+    }
+    return 0;
+}
+
+static color_t pick_color(int held, int64_t now)
+{
+    static int last_active = -1;
+    static int64_t switched_at = -10000;
+    const bool fast = now / 100 % 2;
+    const int active = switcher_active();
+    if (active != last_active) {
+        last_active = active;
+        switched_at = now;
+    }
+
+    if (held >= BUTTON_RESET_MS || now < s_erased_until) {
+        return fast ? RED : WHITE;
+    }
+    if (held >= BUTTON_ERASE_MS) {
+        return WHITE;
+    }
+    const int pairing = ble_hid_pairing_slot();
+    if (pairing >= 0) {
+        return fast ? SLOT_COLOR[pairing] : OFF;
+    }
+    if (now < s_full_until) {
+        return fast ? YELLOW : OFF;
+    }
+    if (active < 0) {
+        return now / 1000 % 2 ? WHITE : OFF;
+    }
+    if (now - switched_at < 400) { // confirmation: blink twice after a switch
+        return (now - switched_at) / 100 % 2 ? SLOT_COLOR[active] : OFF;
+    }
+    if (!usb_input_ok() && now % 2000 < 100) {
+        return YELLOW;
+    }
+    return SLOT_COLOR[active];
+}
+
+static void ui_task(void *arg)
+{
+    led_strip_handle_t led = arg;
+    color_t shown = {255, 255, 255};
+    for (uint32_t tick = 0;; tick++) {
+        const int held = poll_button();
+        const color_t c = pick_color(held, now_ms());
+        if (memcmp(&c, &shown, sizeof(c)) != 0) {
+            shown = c;
+            led_strip_set_pixel(led, 0, c.r * LED_LEVEL / 100, c.g * LED_LEVEL / 100, c.b * LED_LEVEL / 100);
+            led_strip_refresh(led);
+        }
+        if (tick % 10 == 0) {
+            ble_hid_tick();
+        }
+        vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+    }
+}
+
+void ui_start(void)
+{
+    const gpio_config_t button = {
+        .pin_bit_mask = 1ULL << BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&button));
+
+    led_strip_handle_t led;
+    const led_strip_config_t strip = {
+        .strip_gpio_num = LED_GPIO,
+        .max_leds = 1,
+        .led_model = LED_MODEL_WS2812,
+        .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+    };
+    const led_strip_rmt_config_t rmt = {.resolution_hz = 10 * 1000 * 1000};
+    ESP_ERROR_CHECK(led_strip_new_rmt_device(&strip, &rmt, &led));
+    xTaskCreate(ui_task, "ui", 6144, led, 2, NULL);
+}

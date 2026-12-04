@@ -1,0 +1,10 @@
+#pragma once
+#include "hid_parser.h"
+
+#define ROUTER_MAX_SOURCES 8
+
+void router_start(void);
+void router_set_target(int slot); // -1 = no PC
+// Called from the USB driver task. src = index of the USB interface.
+void router_input(int src, const hid_input_t *in);
+void router_source_gone(int src);
