@@ -10,3 +10,4 @@ void battery_receiver_found(uint8_t addr, uint8_t keyboard_iface); // instead of
 void battery_hidpp_found(uint8_t addr, uint8_t hidpp_iface);
 void battery_device_active(void); // a report came from the mouse: it is awake now
 int battery_percent(void);        // -1 = unknown
+void battery_log_health(void); // one log line, every 10 s

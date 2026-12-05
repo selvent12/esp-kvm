@@ -43,6 +43,7 @@ static iface_ctx_t s_ifaces[ROUTER_MAX_SOURCES];
 static QueueHandle_t s_new_ifaces;
 static QueueHandle_t s_msgs;
 static volatile uint32_t s_dropped;
+static volatile uint32_t s_reports[ROUTER_MAX_SOURCES]; // for the health log
 
 static void post(iface_ctx_t *ctx, msg_kind_t kind)
 {
@@ -70,6 +71,7 @@ static void iface_event_cb(hid_host_device_handle_t dev, const hid_host_interfac
     iface_ctx_t *ctx = arg;
     switch (event) {
     case HID_HOST_INTERFACE_EVENT_INPUT_REPORT: {
+        s_reports[ctx - s_ifaces]++;
         usb_msg_t msg = {.src = ctx - s_ifaces, .kind = MSG_REPORT};
         size_t len = 0;
         if (hid_host_device_get_raw_input_report_data(dev, msg.data, sizeof(msg.data), &len) == ESP_OK) {
@@ -266,4 +268,21 @@ bool usb_input_ok(void)
         receivers += first;
     }
     return receivers >= EXPECTED_RECEIVERS;
+}
+
+void usb_input_log_health(void)
+{
+    static uint32_t last[ROUTER_MAX_SOURCES];
+    char line[160];
+    int n = 0;
+    for (int i = 0; i < ROUTER_MAX_SOURCES; i++) {
+        const uint32_t now = s_reports[i];
+        if (s_ifaces[i].used) {
+            n += snprintf(line + n, sizeof(line) - n, " a%u.if%u=%u", s_ifaces[i].params.addr,
+                          s_ifaces[i].params.iface_num, (unsigned)(now - last[i]));
+        }
+        last[i] = now;
+    }
+    ESP_LOGI(TAG_USB, "health: reports/10s%s, queue %u", n ? line : " none",
+             (unsigned)uxQueueMessagesWaiting(s_msgs));
 }

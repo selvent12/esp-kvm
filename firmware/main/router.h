@@ -10,3 +10,4 @@ void router_input(int src, const hid_input_t *in);
 void router_source_gone(int src);
 // PIN entry started: release whatever the active PC holds; the PIN keys never reach it.
 void router_passkey_started(void);
+void router_log_health(void); // one log line, every 10 s

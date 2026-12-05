@@ -4,6 +4,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "ble_hid.h"
 #include "config.h"
@@ -339,9 +340,12 @@ static bool mouse_time(int slot)
     return n == 0 && now - done >= interval - SEND_AHEAD_US;
 }
 
+static volatile uint32_t s_tx_loops, s_sent_keys, s_sent_mouse; // for the health log
+
 static void tx_task(void *arg)
 {
     while (true) {
+        s_tx_loops++;
         ulTaskNotifyTake(pdTRUE, s_count ? 1 : portMAX_DELAY);
         if (s_want != s_target) {
             switch_target(s_want);
@@ -362,6 +366,7 @@ static void tx_task(void *arg)
                 send_consumer(slot, ev.consumer);
             } else {
                 send_keyboard(slot, ev.keyboard);
+                s_sent_keys++;
             }
         }
         if (s_resync) {
@@ -370,6 +375,7 @@ static void tx_task(void *arg)
         }
         ble_mouse_report_t report;
         if (s_count && mouse_time(slot) && pop_mouse(&report)) {
+            s_sent_mouse++;
             while (!ble_hid_send_mouse(slot, &report) && ble_hid_slot_ready(slot)) {
                 vTaskDelay(pdMS_TO_TICKS(2));
             }
@@ -395,4 +401,15 @@ void router_start(void)
     s_keys = xQueueCreate(64, sizeof(key_event_t));
     assert(s_keys);
     xTaskCreate(tx_task, "router_tx", 4096, NULL, 11, &s_tx_task);
+}
+
+void router_log_health(void)
+{
+    static uint32_t loops, keys, mouse;
+    ESP_LOGI("ROUTER", "health: target %d, tx loops %u, keys %u, mouse %u, mouse queue %d",
+             s_target + 1, (unsigned)(s_tx_loops - loops), (unsigned)(s_sent_keys - keys),
+             (unsigned)(s_sent_mouse - mouse), s_count);
+    loops = s_tx_loops;
+    keys = s_sent_keys;
+    mouse = s_sent_mouse;
 }

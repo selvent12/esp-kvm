@@ -372,8 +372,11 @@ static bool query(void)
 }
 
 // The keyboard interface lends its USB channel to HID++ for a moment.
+static uint32_t s_sessions, s_sessions_ok;
+
 static bool session(void)
 {
+    s_sessions++;
     const int64_t start = esp_timer_get_time();
     if (s_ctrl_busy) {
         return false;
@@ -388,7 +391,8 @@ static bool session(void)
     if (!claim(&s_kb)) {
         ESP_LOGE(TAG, "Cannot read the receiver's keyboard interface again");
     }
-    ESP_LOGD(TAG, "Battery check: %s, %lld ms", ok ? "ok" : "no answer", (esp_timer_get_time() - start) / MS);
+    s_sessions_ok += ok;
+    ESP_LOGI(TAG, "Battery check: %s, %lld ms", ok ? "ok" : "no answer", (esp_timer_get_time() - start) / MS);
     return ok;
 }
 
@@ -490,4 +494,11 @@ void battery_start(void)
     ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &s_pp.xfer));
     ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &s_ctrl));
     xTaskCreate(battery_task, "battery", 4096, NULL, 8, NULL);
+}
+
+void battery_log_health(void)
+{
+    ESP_LOGI(TAG, "health: receiver %s, keyboard if %s%s%s, checks %u ok %u, %d%%", s_dev ? "open" : "closed",
+             s_kb.claimed ? "claimed" : "released", s_kb.busy ? " reading" : " idle", s_kb.need_clear ? " halted" : "",
+             (unsigned)s_sessions, (unsigned)s_sessions_ok, s_percent);
 }

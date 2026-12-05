@@ -34,3 +34,4 @@ bool ble_hid_send_consumer(int slot, uint16_t usage);
 bool ble_hid_send_mouse(int slot, const ble_mouse_report_t *report);
 
 int ble_flow_outstanding(uint16_t conn_handle);
+void ble_hid_log_health(void); // one log line, every 10 s

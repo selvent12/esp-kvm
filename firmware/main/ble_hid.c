@@ -554,3 +554,17 @@ void ble_hid_start(void)
     ble_store_config_init();
     nimble_port_freertos_init(host_task);
 }
+
+void ble_hid_log_health(void)
+{
+    char line[120];
+    int n = 0;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        const conn_t *c = &s_conns[i];
+        if (c->handle != BLE_HS_CONN_HANDLE_NONE) {
+            n += snprintf(line + n, sizeof(line) - n, " slot%d%s%s/%uus", c->slot + 1, c->secure ? "" : "-unsecured",
+                          c->subscribed ? "" : "-unsubscribed", (unsigned)c->interval_us);
+        }
+    }
+    ESP_LOGI(TAG, "health: connections%s", n ? line : " none");
+}

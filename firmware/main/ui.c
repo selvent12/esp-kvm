@@ -5,9 +5,11 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "led_strip.h"
 #include "battery.h"
 #include "ble_hid.h"
+#include "router.h"
 #include "config.h"
 #include "slots.h"
 #include "switcher.h"
@@ -131,6 +133,19 @@ static color_t pick_color(int held, int64_t now)
     return SLOT_COLOR[active];
 }
 
+// Every 10 s, so that a freeze can be traced in the serial log: if these lines stop, a task
+// is stuck; if they go on, the counters show which part stopped.
+static void log_health(void)
+{
+    ESP_LOGI(TAG, "health: up %lld s, free heap %u (min %u)", esp_timer_get_time() / 1000000,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    usb_input_log_health();
+    router_log_health();
+    ble_hid_log_health();
+    battery_log_health();
+}
+
 static void ui_task(void *arg)
 {
     led_strip_handle_t led = arg;
@@ -152,6 +167,9 @@ static void ui_task(void *arg)
         }
         if (tick % 10 == 0) {
             ble_hid_tick();
+        }
+        if (tick % 500 == 0) {
+            log_health();
         }
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));
     }
