@@ -34,8 +34,9 @@ static const uint8_t BATTERY = 100;
 
 static uint8_t s_leds;
 static uint16_t s_h_battery;
-uint8_t gatt_keyboard[8], gatt_consumer[2];
-ble_mouse_report_t gatt_mouse;
+// A read of an input report returns zeros: reports go only to the active PC, as notifications.
+static const uint8_t NO_INPUT[8];
+_Static_assert(sizeof(ble_mouse_report_t) <= sizeof(NO_INPUT), "mouse report larger than NO_INPUT");
 uint16_t gatt_h_keyboard, gatt_h_consumer, gatt_h_mouse;
 
 typedef struct {
@@ -106,13 +107,13 @@ static const struct ble_gatt_svc_def SERVICES[] = {
              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC},
             {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = read_blob, .arg = BLOB(NULL, 0),
              .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
-            INPUT_REPORT(REPORT_KEYBOARD, gatt_keyboard, sizeof(gatt_keyboard), &gatt_h_keyboard),
+            INPUT_REPORT(REPORT_KEYBOARD, NO_INPUT, 8, &gatt_h_keyboard),
             {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = access_leds,
              .descriptors = REPORT_REF(REPORT_KEYBOARD, 2),
              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE |
                       BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC},
-            INPUT_REPORT(REPORT_CONSUMER, gatt_consumer, sizeof(gatt_consumer), &gatt_h_consumer),
-            INPUT_REPORT(REPORT_MOUSE, &gatt_mouse, sizeof(gatt_mouse), &gatt_h_mouse),
+            INPUT_REPORT(REPORT_CONSUMER, NO_INPUT, 2, &gatt_h_consumer),
+            INPUT_REPORT(REPORT_MOUSE, NO_INPUT, sizeof(ble_mouse_report_t), &gatt_h_mouse),
             {0},
         },
     },

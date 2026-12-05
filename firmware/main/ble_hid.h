@@ -24,6 +24,8 @@ void ble_hid_forget_all(void);
 
 // The PIN shown by the PC is typed on the USB keyboard.
 bool ble_hid_passkey_active(void);
+// Also true for a few seconds after the PIN ended (or failed): those keys stay in the device too.
+bool ble_hid_passkey_recent(void);
 void ble_hid_passkey_key(uint8_t usage);
 
 // false = could not send right now (buffers full)

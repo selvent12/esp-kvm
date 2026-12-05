@@ -10,9 +10,12 @@
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "ble_hid.h"
 #include "config.h"
 #include "hid_gatt.h"
+#include "router.h"
 #include "slots.h"
 #include "switcher.h"
 
@@ -23,6 +26,7 @@ void ble_store_config_init(void);
 #define APPEARANCE_KEYBOARD 0x03C1
 #define MAX_CONNS CONFIG_BT_NIMBLE_MAX_CONNECTIONS
 #define UNSECURED_TIMEOUT_US (45 * 1000 * 1000) // PIN pairing times out after 30 s
+#define PASSKEY_AFTERMATH_US (3 * 1000 * 1000)  // keys typed right after the PIN stay in the device
 
 _Static_assert(MAX_HOSTS < MAX_CONNS, "one connection must stay reserved for pairing");
 
@@ -44,10 +48,22 @@ static volatile int s_pair_slot = -1;
 static int64_t s_pair_deadline;
 
 static volatile uint16_t s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
+static volatile int64_t s_passkey_ended;
 static uint32_t s_passkey;
 static int s_passkey_digits;
 
+// advertise() is called from the NimBLE host task, the USB input task and the ui task.
+static SemaphoreHandle_t s_adv_lock;
+
 static int gap_event(struct ble_gap_event *event, void *arg);
+
+static void end_passkey(uint16_t conn)
+{
+    if (conn != BLE_HS_CONN_HANDLE_NONE && s_passkey_conn == conn) {
+        s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
+        s_passkey_ended = esp_timer_get_time();
+    }
+}
 
 static conn_t *find_conn(uint16_t handle)
 {
@@ -88,7 +104,7 @@ static int count_conns(void)
     return n;
 }
 
-static void advertise(void)
+static void advertise_locked(void)
 {
     const bool pairing = s_pair_slot >= 0;
     if (count_conns() >= (pairing ? MAX_CONNS : MAX_HOSTS) || ble_gap_adv_active()) {
@@ -122,10 +138,20 @@ static void advertise(void)
     }
 }
 
+static void advertise(void)
+{
+    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
+    advertise_locked();
+    xSemaphoreGive(s_adv_lock);
+}
+
+// Pairing mode changes how the device advertises.
 static void restart_advertising(void)
 {
+    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
     ble_gap_adv_stop();
-    advertise();
+    advertise_locked();
+    xSemaphoreGive(s_adv_lock);
 }
 
 #define ITVL_BEST 6  // x 1.25 ms = 7.5 ms
@@ -193,7 +219,7 @@ static void on_encrypted(conn_t *c)
         return;
     }
     // Without a PIN (Just Works) anyone nearby could receive the keystrokes.
-    if (!desc.sec_state.authenticated) {
+    if (!desc.sec_state.authenticated || desc.sec_state.key_size < 16) {
         ble_store_util_delete_peer(&desc.peer_id_addr);
         reject(c->handle, "no PIN");
         return;
@@ -240,9 +266,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         c = find_conn(event->disconnect.conn.conn_handle);
         if (c) {
             ESP_LOGW(TAG, "Slot %d: disconnected, reason 0x%x", c->slot + 1, event->disconnect.reason);
-            if (s_passkey_conn == c->handle) {
-                s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
-            }
+            end_passkey(c->handle);
             clear_conn(c);
             notify_changed(c);
         }
@@ -264,9 +288,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
 
     case BLE_GAP_EVENT_ENC_CHANGE:
-        if (s_passkey_conn == event->enc_change.conn_handle) {
-            s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
-        }
+        end_passkey(event->enc_change.conn_handle);
         c = find_conn(event->enc_change.conn_handle);
         if (event->enc_change.status != 0) {
             ESP_LOGW(TAG, "Encryption failed: %d", event->enc_change.status);
@@ -294,6 +316,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             s_passkey = 0;
             s_passkey_digits = 0;
             s_passkey_conn = event->passkey.conn_handle;
+            router_passkey_started(); // the active PC must not keep a key held during the PIN
             ESP_LOGW(TAG, "PAIRING slot %d: type the PIN shown by the PC, then Enter", s_pair_slot + 1);
         }
         break;
@@ -320,7 +343,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 void ble_hid_tick(void)
 {
     const int64_t now = esp_timer_get_time();
-    if (s_pair_slot >= 0 && now > s_pair_deadline) {
+    // A PIN being typed finishes first, so the PC lands on the slot whose color was shown.
+    if (s_pair_slot >= 0 && now > s_pair_deadline && !ble_hid_passkey_active()) {
         ESP_LOGW(TAG, "Pairing timed out");
         ble_hid_pairing_stop();
     }
@@ -381,6 +405,11 @@ bool ble_hid_passkey_active(void)
     return s_passkey_conn != BLE_HS_CONN_HANDLE_NONE;
 }
 
+bool ble_hid_passkey_recent(void)
+{
+    return ble_hid_passkey_active() || esp_timer_get_time() - s_passkey_ended < PASSKEY_AFTERMATH_US;
+}
+
 void ble_hid_passkey_key(uint8_t usage)
 {
     int digit = -1;
@@ -398,7 +427,7 @@ void ble_hid_passkey_key(uint8_t usage)
     } else if (usage == 0x28 || usage == 0x58) { // Enter
         struct ble_sm_io io = {.action = BLE_SM_IOACT_INPUT, .passkey = s_passkey};
         const uint16_t conn = s_passkey_conn;
-        s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
+        end_passkey(conn);
         const int rc = ble_sm_inject_io(conn, &io);
         ESP_LOGI(TAG, "PIN sent (%d digits), result %d", s_passkey_digits, rc);
     }
@@ -421,30 +450,35 @@ uint32_t ble_hid_interval_us(int slot)
     return c ? c->interval_us : 15000;
 }
 
+// Our table can change under us (NimBLE host task), so the connection is checked again in
+// NimBLE itself: it must be authenticated and belong to the PC stored in this slot.
 static bool notify(int slot, uint16_t attr, const void *data, uint16_t len)
 {
     const conn_t *c = find_slot(slot);
-    struct os_mbuf *om = c ? ble_hs_mbuf_from_flat(data, len) : NULL;
-    return om && ble_gatts_notify_custom(c->handle, attr, om) == 0;
+    const uint16_t handle = c ? c->handle : BLE_HS_CONN_HANDLE_NONE;
+    struct ble_gap_conn_desc desc;
+    if (handle == BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_find(handle, &desc) != 0
+            || !desc.sec_state.authenticated || slots_find(&desc.peer_id_addr) != slot) {
+        return false;
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+    return om && ble_gatts_notify_custom(handle, attr, om) == 0;
 }
 
 bool ble_hid_send_keyboard(int slot, const uint8_t report[8])
 {
-    memcpy(gatt_keyboard, report, sizeof(gatt_keyboard));
-    return notify(slot, gatt_h_keyboard, gatt_keyboard, sizeof(gatt_keyboard));
+    return notify(slot, gatt_h_keyboard, report, 8);
 }
 
 bool ble_hid_send_consumer(int slot, uint16_t usage)
 {
-    gatt_consumer[0] = usage & 0xFF;
-    gatt_consumer[1] = usage >> 8;
-    return notify(slot, gatt_h_consumer, gatt_consumer, sizeof(gatt_consumer));
+    const uint8_t report[2] = {usage & 0xFF, usage >> 8};
+    return notify(slot, gatt_h_consumer, report, sizeof(report));
 }
 
 bool ble_hid_send_mouse(int slot, const ble_mouse_report_t *report)
 {
-    gatt_mouse = *report;
-    return notify(slot, gatt_h_mouse, &gatt_mouse, sizeof(gatt_mouse));
+    return notify(slot, gatt_h_mouse, report, sizeof(*report));
 }
 
 // Keeps slots in line with the stored bonds. A bond without a slot takes the last free one.
@@ -498,6 +532,9 @@ void ble_hid_start(void)
     for (int i = 0; i < MAX_CONNS; i++) {
         clear_conn(&s_conns[i]);
     }
+    s_passkey_ended = -PASSKEY_AFTERMATH_US;
+    s_adv_lock = xSemaphoreCreateMutex();
+    assert(s_adv_lock);
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;

@@ -25,10 +25,13 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
     uint16_t page = 0, count = 0;
     uint8_t size = 0, id = 0;
     int32_t logical_min = 0;
+    // Local usages are kept as written; a 1- or 2-byte usage takes the Usage Page that is
+    // current at the Main item, which may come after the Usage item.
     uint32_t usages[MAX_USAGES];
+    bool usage_ext[MAX_USAGES];
     int num_usages = 0;
     uint32_t usage_min = 0;
-    bool has_range = false;
+    bool usage_min_ext = false, has_range = false;
 
     for (size_t i = 0; i < len;) {
         const uint8_t prefix = desc[i++];
@@ -59,11 +62,13 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
         case 0x84: id = u; out->has_report_id = true; break;
         case 0x08:
             if (num_usages < MAX_USAGES) {
-                usages[num_usages++] = n == 4 ? u : ((uint32_t)page << 16 | u);
+                usage_ext[num_usages] = n == 4;
+                usages[num_usages++] = u;
             }
             break;
         case 0x18:
-            usage_min = n == 4 ? u : ((uint32_t)page << 16 | u);
+            usage_min = u;
+            usage_min_ext = n == 4;
             has_range = true;
             break;
         default:
@@ -71,18 +76,24 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
         }
 
         if (item == 0x80) { // Input
+            for (int k = 0; k < num_usages; k++) {
+                usages[k] = usage_ext[k] ? usages[k] : ((uint32_t)page << 16 | (usages[k] & 0xFFFF));
+            }
+            const uint32_t range_start = usage_min_ext ? usage_min : ((uint32_t)page << 16 | (usage_min & 0xFFFF));
             const bool constant = u & 1, variable = u & 2;
             // Items with individual usages (X, Y, wheel) become separate fields.
             const bool split = variable && !has_range && num_usages > 0;
+            // An array listing its usages one by one: the value picks one from the list.
+            const bool listed = !variable && !has_range && num_usages > 0;
             const int parts = split ? count : 1;
             for (int p = 0; p < parts && !constant; p++) {
-                const uint32_t usage = has_range ? usage_min
+                const uint32_t usage = has_range ? range_start
                                        : num_usages ? usages[p < num_usages ? p : num_usages - 1]
                                        : (uint32_t)page << 16;
                 if (!is_wanted(usage >> 16) || out->num_fields >= HID_MAX_FIELDS || size == 0 || size > 32) {
                     continue;
                 }
-                out->fields[out->num_fields++] = (hid_field_t) {
+                hid_field_t field = {
                     .report_id = id,
                     .size = size,
                     .offset = offsets[id] + (split ? p * size : 0),
@@ -92,12 +103,22 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
                     .logical_min = logical_min,
                     .variable = variable,
                 };
+                if (listed) {
+                    field.list_start = out->num_listed;
+                    for (int k = 0; k < num_usages && out->num_listed < HID_MAX_LISTED; k++) {
+                        // a list mixing pages keeps only the usages of the first page
+                        out->listed[out->num_listed++] = usages[k] >> 16 == field.page ? usages[k] & 0xFFFF : 0;
+                    }
+                    field.list_len = out->num_listed - field.list_start;
+                }
+                out->fields[out->num_fields++] = field;
             }
             offsets[id] += (uint16_t)size * count;
         }
         if ((prefix & 0x0C) == 0x00) { // every Main item clears the local state
             num_usages = 0;
             usage_min = 0;
+            usage_min_ext = false;
             has_range = false;
         }
     }
@@ -144,21 +165,30 @@ bool hid_decode_report(const hid_layout_t *layout, const uint8_t *data, size_t l
         }
         for (uint16_t i = 0; i < fd->count; i++) {
             const int32_t v = get_bits(data, len, fd->offset + (uint32_t)i * fd->size, fd->size, fd->logical_min < 0);
-            // Array: the value is an index into the usage list. Variable: the position gives the usage.
-            const uint16_t usage = fd->variable ? fd->usage + i : fd->usage + (v - fd->logical_min);
+            // Array: the value is an index into the usages. Variable: the position gives the usage.
+            uint16_t usage;
+            if (fd->variable) {
+                usage = fd->usage + i;
+            } else if (fd->list_len) {
+                const int32_t index = v - fd->logical_min;
+                usage = index >= 0 && index < fd->list_len ? layout->listed[fd->list_start + index] : 0;
+            } else {
+                usage = fd->usage + (v - fd->logical_min);
+            }
+            const bool on = fd->variable ? v != 0 : usage != 0; // in an array, usage 0 = empty slot
             switch (fd->page) {
             case PAGE_KEYBOARD:
                 out->has_keyboard = true;
-                if (!fd->variable && v == 1) {
+                if (!fd->variable && usage == 1) {
                     return false; // ErrorRollOver: too many keys, ignore the report
                 }
-                if (v) {
+                if (on) {
                     add_key(out, usage);
                 }
                 break;
             case PAGE_BUTTON:
                 out->has_mouse = true;
-                if (v && usage >= 1 && usage <= 16) {
+                if (on && usage >= 1 && usage <= 16) {
                     out->buttons |= 1 << (usage - 1);
                 }
                 break;
@@ -168,7 +198,7 @@ bool hid_decode_report(const hid_layout_t *layout, const uint8_t *data, size_t l
                     out->pan += v;
                 } else {
                     out->has_consumer = true;
-                    if (v && !out->consumer) {
+                    if (on && !out->consumer) {
                         out->consumer = usage;
                     }
                 }

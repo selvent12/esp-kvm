@@ -5,6 +5,7 @@
 
 #define HID_MAX_FIELDS 24
 #define HID_MAX_KEYS 10
+#define HID_MAX_LISTED 64 // usages listed one by one for array fields, per layout
 
 typedef struct {
     uint8_t report_id;
@@ -15,12 +16,15 @@ typedef struct {
     uint16_t usage;     // first usage
     int32_t logical_min;
     bool variable;
+    uint8_t list_start, list_len; // array with listed usages: value - logical_min indexes layout.listed
 } hid_field_t;
 
 typedef struct {
     hid_field_t fields[HID_MAX_FIELDS];
     uint8_t num_fields;
     bool has_report_id;
+    uint16_t listed[HID_MAX_LISTED];
+    uint8_t num_listed;
 } hid_layout_t;
 
 // Normalized report; has_* tells which parts it contains.

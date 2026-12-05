@@ -94,6 +94,7 @@ The device name, colors, LED brightness, number of computers and button timings 
 - **The computer was removed and will not pair again.** Start pairing mode, then add the device again. It keeps its old slot.
 - **The active computer sleeps, but input does not move to another one.** Some laptops stay connected over Bluetooth while asleep. Switch with the keyboard shortcut.
 - **The mouse stutters.** Move the board closer to the computer and away from USB 3.0 ports and hubs, which can interfere with 2.4 GHz radio.
+- **Pairing fails on an old computer.** ESP-KVM requires Bluetooth LE Secure Connections (Bluetooth 4.2 or newer, Windows 10 or newer).
 - **The mouse is less smooth on a newly added computer.** Turn that computer's Bluetooth off and on once. Windows applies the faster 7.5 ms interval the next time it connects.
 
 ## How it works
@@ -101,7 +102,7 @@ The device name, colors, LED brightness, number of computers and button timings 
 - **USB:** the firmware parses each receiver's HID report descriptor instead of assuming a fixed format. Vendor-specific interfaces stay closed to save USB channels.
 - **Mouse:** movement from a 1000 Hz mouse is added up and sent once per Bluetooth connection interval, just before the computer listens. No movement is lost, and reports do not queue up.
 - **Switching:** all keys and buttons are released on the old computer first, so nothing stays stuck. Switching shortcuts are not typed on any computer.
-- **Security:** new computers are accepted only in pairing mode and only with a PIN. Connections are encrypted, and keystrokes are never logged.
+- **Security:** new computers are accepted only in pairing mode, only with a PIN and only with Bluetooth LE Secure Connections. Input goes only to the active computer and is never logged; the PIN and anything typed right after it stay in the device.
 
 ## License
 

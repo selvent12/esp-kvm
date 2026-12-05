@@ -5,6 +5,8 @@
 
 void router_start(void);
 void router_set_target(int slot); // -1 = no PC
-// Called from the USB driver task. src = index of the USB interface.
+// Called from the USB input task. src = index of the USB interface.
 void router_input(int src, const hid_input_t *in);
 void router_source_gone(int src);
+// PIN entry started: release whatever the active PC holds; the PIN keys never reach it.
+void router_passkey_started(void);
