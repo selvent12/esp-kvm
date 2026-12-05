@@ -29,7 +29,8 @@ static const uint8_t REPORT_MAP[] = {
 };
 
 static const uint8_t HID_INFO[] = {0x11, 0x01, 0x00, 0x03};                 // HID 1.11, remote wake
-static const uint8_t PNP_ID[] = {0x01, 0xE5, 0x02, 0x01, 0x00, 0x01, 0x00}; // Bluetooth SIG, Espressif
+// Bluetooth SIG company ID 0xFFFF: reserved for devices without an assigned ID. Product 1, version 1.
+static const uint8_t PNP_ID[] = {0x01, 0xFF, 0xFF, 0x01, 0x00, 0x01, 0x00};
 static const uint8_t PROTOCOL_REPORT = 1;
 static uint8_t s_battery = 100; // mouse battery, 100 until known
 
