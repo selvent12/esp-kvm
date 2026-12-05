@@ -13,6 +13,7 @@
 #define BUTTON_ERASE_MS 3000  // erase the active slot
 #define BUTTON_RESET_MS 10000 // erase all slots
 #define PAIRING_TIMEOUT_MS 120000
+#define ERASE_CONFIRM_MS 3000 // Ctrl+Alt+Shift+Backspace must be pressed again within this time
 
 #define LED_GPIO 48
 #define LED_LEVEL 30 // out of 255, ~12%

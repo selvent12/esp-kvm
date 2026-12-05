@@ -27,10 +27,27 @@ static const color_t OFF = {0, 0, 0}, WHITE = {50, 50, 50}, YELLOW = {100, 70, 0
 
 static int64_t s_full_until;   // pairing requested, but all slots are taken
 static int64_t s_erased_until; // confirmation after erasing
+// Keyboard erase, set from the USB input task and carried out in ui_task.
+static volatile int64_t s_erase_armed_until;
+static volatile int s_erase_slot = -1, s_erase_request = -1;
 
 static int64_t now_ms(void)
 {
     return esp_timer_get_time() / 1000;
+}
+
+void ui_erase_key(void)
+{
+    const int64_t now = now_ms();
+    const int active = switcher_active();
+    if (now < s_erase_armed_until && s_erase_slot == active) {
+        s_erase_armed_until = 0;
+        s_erase_request = active;
+    } else if (active >= 0) {
+        s_erase_slot = active;
+        s_erase_armed_until = now + ERASE_CONFIRM_MS;
+        ESP_LOGW(TAG, "Press Ctrl+Alt+Shift+Backspace again to erase slot %d", active + 1);
+    }
 }
 
 void ui_pairing_key(void)
@@ -41,7 +58,7 @@ void ui_pairing_key(void)
         ble_hid_pairing_start(slot);
     } else {
         s_full_until = now_ms() + NOTICE_MS;
-        ESP_LOGW(TAG, "All slots are taken; erase one with the button");
+        ESP_LOGW(TAG, "All slots are taken; erase one first");
     }
 }
 
@@ -86,6 +103,9 @@ static color_t pick_color(int held, int64_t now)
     if (held >= BUTTON_ERASE_MS) {
         return WHITE;
     }
+    if (now < s_erase_armed_until) {
+        return fast ? RED : OFF;
+    }
     const int pairing = ble_hid_pairing_slot();
     if (pairing >= 0) {
         return fast ? SLOT_COLOR[pairing] : OFF;
@@ -111,6 +131,13 @@ static void ui_task(void *arg)
     color_t shown = {255, 255, 255};
     for (uint32_t tick = 0;; tick++) {
         const int held = poll_button();
+        const int erase = s_erase_request;
+        if (erase >= 0) {
+            s_erase_request = -1;
+            ESP_LOGW(TAG, "Erasing slot %d from the keyboard", erase + 1);
+            ble_hid_forget(erase);
+            s_erased_until = now_ms() + NOTICE_MS;
+        }
         const color_t c = pick_color(held, now_ms());
         if (memcmp(&c, &shown, sizeof(c)) != 0) {
             shown = c;

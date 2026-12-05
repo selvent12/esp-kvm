@@ -64,7 +64,7 @@ The computer reconnects by itself from then on. Repeat these steps for each comp
 |---|---|
 | Switch computer | **Ctrl+Alt+Shift+1**, **2**, **3** or **4** |
 | Connect a new computer | **Ctrl+Alt+Shift+P** |
-| Erase the active slot | Hold **BOOT** for 3 seconds until the LED turns white, then release |
+| Erase the active slot | Press **Ctrl+Alt+Shift+Backspace** twice within 3 seconds (the LED blinks red in between), or hold **BOOT** for 3 seconds until the LED turns white, then release |
 | Erase all slots | Hold **BOOT** for 10 seconds until the LED blinks red and white, then release |
 
 After erasing a slot, also remove ESP-KVM from that computer's Bluetooth devices.
@@ -80,6 +80,8 @@ If the active computer disconnects, input moves to another connected one. A comp
 | White, blinking slowly | No computer connected |
 | Short yellow flash every 2 seconds | A receiver is missing from the hub |
 | Yellow, blinking fast | All slots are taken, so erase one first |
+| Red, blinking fast | Press Ctrl+Alt+Shift+Backspace again to erase the active slot |
+| Red and white, blinking | Slot erased |
 
 ## Settings
 

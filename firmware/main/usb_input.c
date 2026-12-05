@@ -18,41 +18,107 @@ typedef struct {
     bool used;
     hid_host_dev_params_t params;
     hid_layout_t layout;
+    int errors; // transfer errors since the last good report
 } iface_ctx_t;
+
+// What the HID driver task hands over to input_task.
+typedef enum {
+    MSG_REPORT,
+    MSG_RELEASE, // forget what this interface holds down
+    MSG_GONE,    // interface closed
+} msg_kind_t;
+
+typedef struct {
+    uint8_t src;
+    uint8_t kind;
+    uint8_t len;
+    uint8_t data[64];
+} usb_msg_t;
+
+#define MAX_TRANSFER_ERRORS 5
 
 static iface_ctx_t s_ifaces[ROUTER_MAX_SOURCES];
 static QueueHandle_t s_new_ifaces;
+static QueueHandle_t s_msgs;
+static volatile uint32_t s_dropped;
 
-static void on_report(hid_host_device_handle_t dev, iface_ctx_t *ctx)
+static void post(iface_ctx_t *ctx, msg_kind_t kind)
 {
-    uint8_t data[64];
-    size_t len = 0;
-    hid_input_t input;
-    if (hid_host_device_get_raw_input_report_data(dev, data, sizeof(data), &len) == ESP_OK
-            && hid_decode_report(&ctx->layout, data, len, &input)) {
-        router_input(ctx - s_ifaces, &input);
-    }
+    const usb_msg_t msg = {.src = ctx - s_ifaces, .kind = kind};
+    xQueueSend(s_msgs, &msg, portMAX_DELAY); // must not be lost: it releases keys
 }
 
-// Runs in the HID driver task.
+// The HID driver stops reading after a transfer error, so the receiver would go silent.
+static void restart(hid_host_device_handle_t dev, iface_ctx_t *ctx)
+{
+    post(ctx, MSG_RELEASE);
+    if (++ctx->errors > MAX_TRANSFER_ERRORS) {
+        ESP_LOGE(TAG_USB, "  giving up on addr %u if %u; replug the receiver", ctx->params.addr, ctx->params.iface_num);
+        return;
+    }
+    hid_host_device_stop(dev);
+    const esp_err_t err = hid_host_device_start(dev);
+    ESP_LOGW(TAG_USB, "  restarted: %s", esp_err_to_name(err));
+}
+
+// Runs in the HID driver task, which asks for the next report only after this returns.
+// Kept short (see esp-idf issue #14996): reports are copied and decoded in input_task.
 static void iface_event_cb(hid_host_device_handle_t dev, const hid_host_interface_event_t event, void *arg)
 {
     iface_ctx_t *ctx = arg;
     switch (event) {
-    case HID_HOST_INTERFACE_EVENT_INPUT_REPORT:
-        on_report(dev, ctx);
+    case HID_HOST_INTERFACE_EVENT_INPUT_REPORT: {
+        usb_msg_t msg = {.src = ctx - s_ifaces, .kind = MSG_REPORT};
+        size_t len = 0;
+        if (hid_host_device_get_raw_input_report_data(dev, msg.data, sizeof(msg.data), &len) == ESP_OK) {
+            msg.len = len;
+            ctx->errors = 0;
+            if (xQueueSend(s_msgs, &msg, 0) != pdTRUE) {
+                s_dropped++;
+            }
+        }
         break;
+    }
     case HID_HOST_INTERFACE_EVENT_DISCONNECTED:
         ESP_LOGW(TAG_USB, "Disconnected: addr %u if %u", ctx->params.addr, ctx->params.iface_num);
         hid_host_device_close(dev);
-        router_source_gone(ctx - s_ifaces);
-        ctx->used = false;
+        post(ctx, MSG_GONE);
         break;
     case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
         ESP_LOGE(TAG_USB, "Transfer error: addr %u if %u", ctx->params.addr, ctx->params.iface_num);
+        restart(dev, ctx);
         break;
     default:
         break;
+    }
+}
+
+// Decodes reports and feeds the router, in arrival order, outside the USB driver.
+static void input_task(void *arg)
+{
+    usb_msg_t msg;
+    while (true) {
+        xQueueReceive(s_msgs, &msg, portMAX_DELAY);
+        iface_ctx_t *ctx = &s_ifaces[msg.src];
+        hid_input_t input;
+        switch (msg.kind) {
+        case MSG_REPORT:
+            if (hid_decode_report(&ctx->layout, msg.data, msg.len, &input)) {
+                router_input(msg.src, &input);
+            }
+            break;
+        case MSG_RELEASE:
+            router_source_gone(msg.src);
+            break;
+        case MSG_GONE:
+            router_source_gone(msg.src);
+            ctx->used = false; // only now may open_task reuse it
+            break;
+        }
+        if (s_dropped) {
+            ESP_LOGW(TAG_USB, "%u USB reports dropped (queue full)", (unsigned)s_dropped);
+            s_dropped = 0;
+        }
     }
 }
 
@@ -110,6 +176,7 @@ static void open_iface(hid_host_device_handle_t dev)
     if (!desc) {
         ESP_LOGE(TAG_USB, "  report descriptor unavailable");
         hid_host_device_close(dev);
+        ctx->used = false;
         return;
     }
     hid_parse_descriptor(desc, len, &ctx->layout);
@@ -150,7 +217,10 @@ static void usb_lib_task(void *arg)
 void usb_input_start(void)
 {
     s_new_ifaces = xQueueCreate(16, sizeof(hid_host_device_handle_t));
-    assert(s_new_ifaces);
+    s_msgs = xQueueCreate(128, sizeof(usb_msg_t));
+    assert(s_new_ifaces && s_msgs);
+    // Same priority as the HID driver task; the pairing PIN is processed here.
+    xTaskCreate(input_task, "usb_input", 8192, NULL, 9, NULL);
 
     xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 10, NULL, 0);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -158,7 +228,7 @@ void usb_input_start(void)
     const hid_host_driver_config_t cfg = {
         .create_background_task = true,
         .task_priority = 9,
-        .stack_size = 8192, // the pairing PIN is processed in this task
+        .stack_size = 4096,
         .core_id = 0,
         .callback = driver_event_cb,
     };

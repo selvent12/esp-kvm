@@ -55,14 +55,16 @@ static bool contains(const uint8_t *keys, int n, uint8_t key)
 }
 
 #define KEY_P 0x13
+#define KEY_BACKSPACE 0x2A
 #define HOTKEY_PAIRING MAX_HOSTS
+#define HOTKEY_ERASE (MAX_HOSTS + 1)
 
 static bool pressed_now(const uint8_t *report, uint8_t key)
 {
     return contains(report + 2, 6, key) && !contains(s_keyboard + 2, 6, key);
 }
 
-// Ctrl+Alt+Shift + 1..4 -> slot, + P -> HOTKEY_PAIRING, otherwise -1
+// Ctrl+Alt+Shift + 1..4 -> slot, + P -> HOTKEY_PAIRING, + Backspace -> HOTKEY_ERASE, otherwise -1
 static int find_hotkey(const uint8_t *report)
 {
     const uint8_t m = report[0];
@@ -74,7 +76,7 @@ static int find_hotkey(const uint8_t *report)
             return slot;
         }
     }
-    return pressed_now(report, KEY_P) ? HOTKEY_PAIRING : -1;
+    return pressed_now(report, KEY_P) ? HOTKEY_PAIRING : pressed_now(report, KEY_BACKSPACE) ? HOTKEY_ERASE : -1;
 }
 
 static void queue_keyboard(const uint8_t *report)
@@ -117,6 +119,8 @@ static void update_keyboard(void)
             memcpy(s_keyboard, merged, sizeof(merged));
             if (hotkey == HOTKEY_PAIRING) {
                 ui_pairing_key();
+            } else if (hotkey == HOTKEY_ERASE) {
+                ui_erase_key();
             } else {
                 switcher_select(hotkey);
             }
