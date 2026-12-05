@@ -12,7 +12,7 @@ An ESP32-S3 reads the keyboard's and mouse's own USB receivers through a USB hub
                                                            └─ PC 4
 ```
 
-> **Status:** works day to day with two Windows laptops connected at the same time. Four computers at once, and macOS, Linux and phones, have not been tested yet.
+> **Status:** works day to day with three Windows computers; up to two have been connected at the same time. Four computers at once, and macOS, Linux and phones, have not been tested yet.
 
 ## Hardware
 
@@ -82,10 +82,15 @@ If the active computer disconnects, input moves to another connected one. A comp
 | Yellow, blinking fast | All slots are taken, so erase one first |
 | Red, blinking fast | Press Ctrl+Alt+Shift+Backspace again to erase the active slot |
 | Red and white, blinking | Slot erased |
+| Two short orange flashes every 10 seconds | Mouse battery below 15% |
+
+### Mouse battery
+
+The mouse's battery level is shown on every connected computer as the battery of ESP-KVM (in Windows: **Settings → Bluetooth & devices**). It is read about once an hour, the next time the mouse moves, and about 10 seconds after the receiver is plugged in. Until the first reading it shows 100%. Only the keyboard's battery is not shown, since the Bolt receiver has no USB channel to spare.
 
 ## Settings
 
-The device name, colors, LED brightness, number of computers and button timings are in [`firmware/main/config.h`](firmware/main/config.h). If you use a single receiver, set `EXPECTED_RECEIVERS` to `1`.
+The device name, colors, LED brightness, number of computers and button timings are in [`firmware/main/config.h`](firmware/main/config.h). If you use a single receiver, set `EXPECTED_RECEIVERS` to `1`. The mouse battery is read from the receiver set in `BATTERY_RECEIVER_PID` (the G305's Lightspeed receiver); set it to `0` to turn this off.
 
 ## Troubleshooting
 
@@ -100,6 +105,7 @@ The device name, colors, LED brightness, number of computers and button timings 
 ## How it works
 
 - **USB:** the firmware parses each receiver's HID report descriptor instead of assuming a fixed format. Vendor-specific interfaces stay closed to save USB channels.
+- **Battery:** the hub and the two receivers use all 8 USB channels. The mouse receiver's keyboard interface carries nothing but must be read, or the mouse stops. So the firmware reads it with its own USB client, and once an hour lends its channel to the receiver's Logitech HID++ interface for about 10 ms to ask the mouse for its battery level.
 - **Mouse:** movement from a 1000 Hz mouse is added up and sent once per Bluetooth connection interval, just before the computer listens. No movement is lost, and reports do not queue up.
 - **Switching:** all keys and buttons are released on the old computer first, so nothing stays stuck. Switching shortcuts are not typed on any computer.
 - **Security:** new computers are accepted only in pairing mode, only with a PIN and only with Bluetooth LE Secure Connections. Input goes only to the active computer and is never logged; the PIN and anything typed right after it stay in the device.

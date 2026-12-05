@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "led_strip.h"
+#include "battery.h"
 #include "ble_hid.h"
 #include "config.h"
 #include "slots.h"
@@ -24,6 +25,7 @@ typedef struct {
 
 static const color_t SLOT_COLOR[MAX_HOSTS] = SLOT_COLORS;
 static const color_t OFF = {0, 0, 0}, WHITE = {50, 50, 50}, YELLOW = {100, 70, 0}, RED = {100, 0, 0};
+static const color_t ORANGE = {100, 25, 0};
 
 static int64_t s_full_until;   // pairing requested, but all slots are taken
 static int64_t s_erased_until; // confirmation after erasing
@@ -121,6 +123,10 @@ static color_t pick_color(int held, int64_t now)
     }
     if (!usb_input_ok() && now % 2000 < 100) {
         return YELLOW;
+    }
+    const int battery = battery_percent(), phase = now % 10000;
+    if (battery >= 0 && battery < BATTERY_LOW_PERCENT && (phase < 100 || (phase >= 250 && phase < 350))) {
+        return ORANGE; // mouse battery low: two short flashes every 10 s
     }
     return SLOT_COLOR[active];
 }

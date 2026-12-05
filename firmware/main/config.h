@@ -9,6 +9,12 @@
 // Receivers expected in the hub; if one is missing the LED flashes yellow
 #define EXPECTED_RECEIVERS 2
 
+// Receiver whose device reports its battery level (Logitech Lightspeed, G305).
+// battery.c reads its keyboard interface and shares that USB channel with HID++. 0 = off.
+#define LOGITECH_VID 0x046D
+#define BATTERY_RECEIVER_PID 0xC53F
+#define BATTERY_LOW_PERCENT 15 // below this the LED flashes orange
+
 #define BUTTON_GPIO 0 // BOOT
 #define BUTTON_ERASE_MS 3000  // erase the active slot
 #define BUTTON_RESET_MS 10000 // erase all slots

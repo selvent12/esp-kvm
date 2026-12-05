@@ -1,5 +1,6 @@
 // GATT services: HID (keyboard + consumer + mouse), Device Information, Battery.
 #include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
 #include "hid_gatt.h"
 
 #define REPORT_KEYBOARD 1
@@ -30,7 +31,7 @@ static const uint8_t REPORT_MAP[] = {
 static const uint8_t HID_INFO[] = {0x11, 0x01, 0x00, 0x03};                 // HID 1.11, remote wake
 static const uint8_t PNP_ID[] = {0x01, 0xE5, 0x02, 0x01, 0x00, 0x01, 0x00}; // Bluetooth SIG, Espressif
 static const uint8_t PROTOCOL_REPORT = 1;
-static const uint8_t BATTERY = 100;
+static uint8_t s_battery = 100; // mouse battery, 100 until known
 
 static uint8_t s_leds;
 static uint16_t s_h_battery;
@@ -90,7 +91,7 @@ static const struct ble_gatt_svc_def SERVICES[] = {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = BLE_UUID16_DECLARE(0x180F), // Battery
         .characteristics = (struct ble_gatt_chr_def[]) {
-            {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = read_blob, .arg = BLOB(&BATTERY, 1),
+            {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = read_blob, .arg = BLOB(&s_battery, 1),
              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_h_battery},
             {0},
         },
@@ -120,8 +121,25 @@ static const struct ble_gatt_svc_def SERVICES[] = {
     {0},
 };
 
+// The level is set from the battery task, but GATT updates belong to the NimBLE host task.
+static struct ble_npl_event s_battery_event;
+
+static void battery_changed(struct ble_npl_event *ev)
+{
+    ble_gatts_chr_updated(s_h_battery); // notifies every PC that subscribed
+}
+
 int hid_gatt_register(void)
 {
+    ble_npl_event_init(&s_battery_event, battery_changed, NULL);
     const int rc = ble_gatts_count_cfg(SERVICES);
     return rc ? rc : ble_gatts_add_svcs(SERVICES);
+}
+
+void hid_gatt_set_battery(uint8_t percent)
+{
+    if (s_battery != percent) {
+        s_battery = percent;
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_battery_event);
+    }
 }

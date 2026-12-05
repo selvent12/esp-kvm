@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "usb/hid_host.h"
 #include "usb/usb_host.h"
+#include "battery.h"
 #include "config.h"
 #include "hid_parser.h"
 #include "router.h"
@@ -19,6 +20,7 @@ typedef struct {
     hid_host_dev_params_t params;
     hid_layout_t layout;
     int errors; // transfer errors since the last good report
+    bool battery_rx; // an input interface of the receiver whose battery is read
 } iface_ctx_t;
 
 // What the HID driver task hands over to input_task.
@@ -104,6 +106,9 @@ static void input_task(void *arg)
         switch (msg.kind) {
         case MSG_REPORT:
             if (hid_decode_report(&ctx->layout, msg.data, msg.len, &input)) {
+                if (ctx->battery_rx) {
+                    battery_device_active();
+                }
                 router_input(msg.src, &input);
             }
             break;
@@ -144,8 +149,19 @@ static void open_iface(hid_host_device_handle_t dev)
     ESP_LOGI(TAG_USB, "Interface: addr %u VID %04x PID %04x \"%s\" if %u subclass %u proto %u",
              params.addr, info.VID, info.PID, product, params.iface_num, params.sub_class, params.proto);
 
-    // The ESP32-S3 has only 8 USB channels; interfaces without a boot protocol (HID++) stay closed.
+    // The ESP32-S3 has only 8 USB channels, so vendor interfaces (HID++) stay closed. The mouse
+    // receiver's keyboard interface and its HID++ interface go to the battery module, which
+    // shares one channel between them.
+    const bool battery_rx = info.VID == LOGITECH_VID && info.PID == BATTERY_RECEIVER_PID;
+    if (battery_rx && params.proto == HID_PROTOCOL_KEYBOARD) {
+        ESP_LOGI(TAG_USB, "  read by the battery module");
+        battery_receiver_found(params.addr, params.iface_num);
+        return;
+    }
     if (params.proto == HID_PROTOCOL_NONE) {
+        if (battery_rx) {
+            battery_hidpp_found(params.addr, params.iface_num);
+        }
         ESP_LOGI(TAG_USB, "  ignored (vendor)");
         return;
     }
@@ -162,6 +178,7 @@ static void open_iface(hid_host_device_handle_t dev)
     }
     memset(ctx, 0, sizeof(*ctx));
     ctx->params = params;
+    ctx->battery_rx = battery_rx;
     ctx->used = true;
 
     const hid_host_device_config_t cfg = {.callback = iface_event_cb, .callback_arg = ctx};
@@ -224,6 +241,7 @@ void usb_input_start(void)
 
     xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 10, NULL, 0);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    battery_start(); // a USB Host client: needs the library installed
 
     const hid_host_driver_config_t cfg = {
         .create_background_task = true,

@@ -8,3 +8,4 @@
 extern uint16_t gatt_h_keyboard, gatt_h_consumer, gatt_h_mouse;
 
 int hid_gatt_register(void);
+void hid_gatt_set_battery(uint8_t percent);
