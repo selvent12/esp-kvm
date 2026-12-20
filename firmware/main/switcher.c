@@ -47,18 +47,21 @@ int switcher_active(void)
 
 void switcher_select(int slot)
 {
+    bool save = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (ble_hid_slot_ready(slot)) {
+    const bool ready = ble_hid_slot_ready(slot);
+    if (ready) {
         s_manual = true;
         activate(slot);
-        if (s_chosen != slot) {
-            s_chosen = slot;
-            slots_save_chosen(slot);
-        }
-    } else {
-        ESP_LOGW(TAG, "Slot %d is not connected", slot + 1);
+        save = s_chosen != slot;
+        s_chosen = slot;
     }
     xSemaphoreGive(s_lock);
+    if (save) {
+        slots_save_chosen(slot); // a flash write: not while the NimBLE host task may wait for s_lock
+    } else if (!ready) {
+        ESP_LOGW(TAG, "Slot %d is not connected", slot + 1);
+    }
 }
 
 static int pick_slot(void)

@@ -17,6 +17,9 @@ static const char *TAG_USB = "USBH";
 
 typedef struct {
     bool used;
+    // open_iface still works on the device. A disconnect meanwhile only sets gone, and
+    // open_iface closes the device once it is done (s_ctx_lock).
+    bool opening, gone;
     hid_host_dev_params_t params;
     hid_layout_t layout;
     int errors; // transfer errors since the last good report
@@ -40,6 +43,7 @@ typedef struct {
 #define MAX_TRANSFER_ERRORS 5
 
 static iface_ctx_t s_ifaces[ROUTER_MAX_SOURCES];
+static portMUX_TYPE s_ctx_lock = portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t s_new_ifaces;
 static QueueHandle_t s_msgs;
 static volatile uint32_t s_dropped;
@@ -51,12 +55,27 @@ static void post(iface_ctx_t *ctx, msg_kind_t kind)
     xQueueSend(s_msgs, &msg, portMAX_DELAY); // must not be lost: it releases keys
 }
 
+// In the HID driver task: the device is closed here, unless open_iface still uses it.
+static void close_from_driver(hid_host_device_handle_t dev, iface_ctx_t *ctx)
+{
+    portENTER_CRITICAL(&s_ctx_lock);
+    const bool opening = ctx->opening, closed = ctx->gone;
+    ctx->gone = true;
+    portEXIT_CRITICAL(&s_ctx_lock);
+    if (!opening && !closed) {
+        hid_host_device_close(dev);
+        post(ctx, MSG_GONE);
+    }
+}
+
 // The HID driver stops reading after a transfer error, so the receiver would go silent.
 static void restart(hid_host_device_handle_t dev, iface_ctx_t *ctx)
 {
     post(ctx, MSG_RELEASE);
     if (++ctx->errors > MAX_TRANSFER_ERRORS) {
+        // Closed, so the LED shows the receiver as missing.
         ESP_LOGE(TAG_USB, "  giving up on addr %u if %u; replug the receiver", ctx->params.addr, ctx->params.iface_num);
+        close_from_driver(dev, ctx);
         return;
     }
     hid_host_device_stop(dev);
@@ -85,8 +104,7 @@ static void iface_event_cb(hid_host_device_handle_t dev, const hid_host_interfac
     }
     case HID_HOST_INTERFACE_EVENT_DISCONNECTED:
         ESP_LOGW(TAG_USB, "Disconnected: addr %u if %u", ctx->params.addr, ctx->params.iface_num);
-        hid_host_device_close(dev);
-        post(ctx, MSG_GONE);
+        close_from_driver(dev, ctx);
         break;
     case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
         ESP_LOGE(TAG_USB, "Transfer error: addr %u if %u", ctx->params.addr, ctx->params.iface_num);
@@ -181,6 +199,7 @@ static void open_iface(hid_host_device_handle_t dev)
     memset(ctx, 0, sizeof(*ctx));
     ctx->params = params;
     ctx->battery_rx = battery_rx;
+    ctx->opening = true;
     ctx->used = true;
 
     const hid_host_device_config_t cfg = {.callback = iface_event_cb, .callback_arg = ctx};
@@ -192,18 +211,32 @@ static void open_iface(hid_host_device_handle_t dev)
     }
     size_t len = 0;
     const uint8_t *desc = hid_host_get_report_descriptor(dev, &len);
-    if (!desc) {
+    if (desc) {
+        hid_parse_descriptor(desc, len, &ctx->layout);
+        ESP_LOGI(TAG_USB, "  descriptor %u bytes, %u fields", (unsigned)len, ctx->layout.num_fields);
+        // Report only on change. Optional in the HID spec, so an error does not matter.
+        hid_class_request_set_idle(dev, 0, 0);
+        err = hid_host_device_start(dev);
+        ESP_LOGI(TAG_USB, "  start: %s", esp_err_to_name(err));
+    } else {
         ESP_LOGE(TAG_USB, "  report descriptor unavailable");
-        hid_host_device_close(dev);
-        ctx->used = false;
-        return;
+        err = ESP_FAIL;
     }
-    hid_parse_descriptor(desc, len, &ctx->layout);
-    ESP_LOGI(TAG_USB, "  descriptor %u bytes, %u fields", (unsigned)len, ctx->layout.num_fields);
-    // Report only on change. Optional in the HID spec, so an error does not matter.
-    hid_class_request_set_idle(dev, 0, 0);
-    err = hid_host_device_start(dev);
-    ESP_LOGI(TAG_USB, "  start: %s", esp_err_to_name(err));
+
+    portENTER_CRITICAL(&s_ctx_lock);
+    ctx->opening = false;
+    const bool gone = ctx->gone;
+    ctx->gone = gone || err != ESP_OK; // from now on the driver task does not close it
+    portEXIT_CRITICAL(&s_ctx_lock);
+    if (gone || err != ESP_OK) {
+        // Not reading (for example no USB channel left), or unplugged meanwhile. The slot is
+        // freed by input_task, after any report already queued for it.
+        if (gone) {
+            ESP_LOGW(TAG_USB, "  unplugged while opening");
+        }
+        hid_host_device_close(dev);
+        post(ctx, MSG_GONE);
+    }
 }
 
 static void open_task(void *arg)
@@ -273,13 +306,17 @@ bool usb_input_ok(void)
 void usb_input_log_health(void)
 {
     static uint32_t last[ROUTER_MAX_SOURCES];
-    char line[160];
-    int n = 0;
+    char line[200];
+    size_t n = 0;
     for (int i = 0; i < ROUTER_MAX_SOURCES; i++) {
         const uint32_t now = s_reports[i];
         if (s_ifaces[i].used) {
-            n += snprintf(line + n, sizeof(line) - n, " a%u.if%u=%u", s_ifaces[i].params.addr,
-                          s_ifaces[i].params.iface_num, (unsigned)(now - last[i]));
+            // snprintf returns the length it wanted: once the line is full, n stays at its end.
+            const int w = snprintf(line + n, sizeof(line) - n, " a%u.if%u=%u", s_ifaces[i].params.addr,
+                                   s_ifaces[i].params.iface_num, (unsigned)(now - last[i]));
+            if (w >= 0) {
+                n = n + w < sizeof(line) ? n + w : sizeof(line) - 1;
+            }
         }
         last[i] = now;
     }

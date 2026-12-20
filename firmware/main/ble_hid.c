@@ -25,16 +25,29 @@ void ble_store_config_init(void);
 
 #define APPEARANCE_KEYBOARD 0x03C1
 #define MAX_CONNS CONFIG_BT_NIMBLE_MAX_CONNECTIONS
-#define UNSECURED_TIMEOUT_US (45 * 1000 * 1000) // PIN pairing times out after 30 s
+#define PAIRING_UNSECURED_US (45 * 1000 * 1000) // PIN pairing times out after 30 s
+// Outside pairing mode only stored PCs get in, and they encrypt within a second. Anything else
+// is dropped quickly, so a stranger cannot keep the connections taken.
+#define UNSECURED_TIMEOUT_US (5 * 1000 * 1000)
 #define PASSKEY_AFTERMATH_US (3 * 1000 * 1000)  // keys typed right after the PIN stay in the device
+#define PASSKEY_DIGITS 6
+
+// Report notifications each PC asked for (CCCD).
+#define SUB_KEYBOARD 1
+#define SUB_CONSUMER 2
+#define SUB_MOUSE 4
 
 _Static_assert(MAX_HOSTS < MAX_CONNS, "one connection must stay reserved for pairing");
 
+// Written only in the NimBLE host task (ble_hid_tick hands its work over to it). Other tasks
+// only read the 32-bit fields, and notify() checks the connection again inside NimBLE.
 typedef struct {
     volatile uint16_t handle;
     volatile int slot;
-    volatile bool secure, subscribed;
-    volatile int64_t params_at; // when to tune the interval, 0 = done
+    volatile bool secure;
+    volatile uint8_t subs;      // SUB_*
+    int pair_slot;              // slot chosen when this PC got its PIN, -1 = none
+    int64_t params_at;          // when to tune the interval, 0 = done
     uint8_t params_tries;
     volatile uint32_t interval_us;
     uint16_t latency;
@@ -45,24 +58,30 @@ static conn_t s_conns[MAX_CONNS];
 static uint8_t s_own_addr_type;
 
 static volatile int s_pair_slot = -1;
-static int64_t s_pair_deadline;
 
-static volatile uint16_t s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
-static volatile int64_t s_passkey_ended;
+// Pairing and PIN state, shared by the NimBLE host task and the USB input task. 64-bit values
+// are not written in one step on this 32-bit CPU, so everything here goes through s_state_lock.
+static portMUX_TYPE s_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_pair_deadline;
+static uint16_t s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
+static int64_t s_passkey_ended;
 static uint32_t s_passkey;
 static int s_passkey_digits;
 
 // advertise() is called from the NimBLE host task, the USB input task and the ui task.
 static SemaphoreHandle_t s_adv_lock;
+static struct ble_npl_event s_tick_event;
 
 static int gap_event(struct ble_gap_event *event, void *arg);
 
 static void end_passkey(uint16_t conn)
 {
+    portENTER_CRITICAL(&s_state_lock);
     if (conn != BLE_HS_CONN_HANDLE_NONE && s_passkey_conn == conn) {
         s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
         s_passkey_ended = esp_timer_get_time();
     }
+    portEXIT_CRITICAL(&s_state_lock);
 }
 
 static conn_t *find_conn(uint16_t handle)
@@ -77,7 +96,7 @@ static conn_t *find_conn(uint16_t handle)
 
 static bool is_ready(const conn_t *c)
 {
-    return c->handle != BLE_HS_CONN_HANDLE_NONE && c->slot >= 0 && c->secure && c->subscribed;
+    return c->handle != BLE_HS_CONN_HANDLE_NONE && c->slot >= 0 && c->secure && (c->subs & SUB_KEYBOARD);
 }
 
 static conn_t *find_slot(int slot)
@@ -92,14 +111,14 @@ static conn_t *find_slot(int slot)
 
 static void clear_conn(conn_t *c)
 {
-    *c = (conn_t) {.handle = BLE_HS_CONN_HANDLE_NONE, .slot = -1, .interval_us = 15000};
+    *c = (conn_t) {.handle = BLE_HS_CONN_HANDLE_NONE, .slot = -1, .pair_slot = -1, .interval_us = 15000};
 }
 
-static int count_conns(void)
+static int count_conns(bool secure_only)
 {
     int n = 0;
     for (int i = 0; i < MAX_CONNS; i++) {
-        n += s_conns[i].handle != BLE_HS_CONN_HANDLE_NONE;
+        n += s_conns[i].handle != BLE_HS_CONN_HANDLE_NONE && (!secure_only || s_conns[i].secure);
     }
     return n;
 }
@@ -107,7 +126,9 @@ static int count_conns(void)
 static void advertise_locked(void)
 {
     const bool pairing = s_pair_slot >= 0;
-    if (count_conns() >= (pairing ? MAX_CONNS : MAX_HOSTS) || ble_gap_adv_active()) {
+    // Outside pairing mode, a connection that has not encrypted yet (a stranger) does not keep
+    // a stored PC out: advertising goes on until every stored PC could be connected.
+    if (count_conns(false) >= MAX_CONNS || (!pairing && count_conns(true) >= MAX_HOSTS) || ble_gap_adv_active()) {
         return;
     }
     static const ble_uuid16_t uuid = BLE_UUID16_INIT(UUID_HID_SERVICE);
@@ -164,16 +185,22 @@ static void on_interval_remembered(uint16_t conn, int status, void *arg)
     ESP_LOGI(TAG, "Connection %u: 7.5 ms from the next reconnect, status %d", conn, status);
 }
 
+#define TUNE_BEST_TRIES 2 // a PC alone is asked for 7.5 ms this many times, then for 15 ms (macOS, iOS)
+
 // The controller refuses to request less than 15 ms while several PCs are connected (measured on IDF 5.5.6).
 // Windows does remember a request sent over L2CAP, though, and applies it on the next connection.
 static void tune_interval(conn_t *c)
 {
     const int itvl = c->interval_us / 1250;
+    const bool alone = count_conns(false) == 1;
+    const bool settle = alone && c->params_tries >= TUNE_BEST_TRIES; // 7.5 ms was refused
     c->params_at = 0;
-    if ((itvl <= ITVL_BEST && c->latency == 0) || c->params_tries >= TUNE_MAX_TRIES) {
+    if (c->latency == 0 && (itvl <= ITVL_BEST || (settle && itvl <= ITVL_OK))) {
         return;
     }
-    const bool alone = count_conns() == 1;
+    if (c->params_tries >= TUNE_MAX_TRIES) {
+        return;
+    }
     if (!alone && itvl <= ITVL_OK && c->latency == 0) {
         struct ble_l2cap_sig_update_params best = {
             .itvl_min = ITVL_BEST, .itvl_max = ITVL_BEST, .slave_latency = 0, .timeout_multiplier = 400,
@@ -181,7 +208,7 @@ static void tune_interval(conn_t *c)
         ble_l2cap_sig_update(c->handle, &best, on_interval_remembered, NULL);
         return;
     }
-    const uint16_t want = alone ? ITVL_BEST : ITVL_OK;
+    const uint16_t want = alone && !settle ? ITVL_BEST : ITVL_OK;
     const struct ble_gap_upd_params p = {
         .itvl_min = want, .itvl_max = want, .latency = 0, .supervision_timeout = 400,
     };
@@ -212,6 +239,67 @@ static void reject(uint16_t handle, const char *why)
     ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
 }
 
+// ---------------------------------------------------------------- repeat pairing
+// A PC that forgot its bond pairs again, and NimBLE needs the old bond deleted for that. It is
+// kept here until the new pairing succeeds: if the PIN is not entered, or another device used
+// the stored PC's address, the old bond is put back and the stored PC still reconnects.
+#define STASH_CCCDS 8
+
+static struct {
+    bool valid;
+    uint16_t conn;
+    ble_addr_t addr;
+    bool has_our, has_peer;
+    struct ble_store_value_sec our, peer;
+    struct ble_store_value_cccd cccds[STASH_CCCDS];
+    int num_cccds;
+} s_stash;
+
+static int stash_cccd(int obj_type, union ble_store_value *val, void *arg)
+{
+    if (ble_addr_cmp(&val->cccd.peer_addr, &s_stash.addr) == 0 && s_stash.num_cccds < STASH_CCCDS) {
+        s_stash.cccds[s_stash.num_cccds++] = val->cccd;
+    }
+    return 0;
+}
+
+static void stash_bond(uint16_t conn, const ble_addr_t *addr)
+{
+    memset(&s_stash, 0, sizeof(s_stash));
+    s_stash.conn = conn;
+    s_stash.addr = *addr;
+    const struct ble_store_key_sec key = {.peer_addr = *addr};
+    s_stash.has_our = ble_store_read_our_sec(&key, &s_stash.our) == 0;
+    s_stash.has_peer = ble_store_read_peer_sec(&key, &s_stash.peer) == 0;
+    ble_store_iterate(BLE_STORE_OBJ_TYPE_CCCD, stash_cccd, NULL);
+    s_stash.valid = true;
+}
+
+// restore: the new pairing failed, or gave another address; otherwise the old bond is dropped.
+static void stash_finish(uint16_t conn, bool restore)
+{
+    if (!s_stash.valid || s_stash.conn != conn) {
+        return;
+    }
+    s_stash.valid = false;
+    if (!restore) {
+        return;
+    }
+    ble_store_util_delete_peer(&s_stash.addr); // whatever the failed attempt left
+    if (s_stash.has_our) {
+        ble_store_write_our_sec(&s_stash.our);
+    }
+    if (s_stash.has_peer) {
+        ble_store_write_peer_sec(&s_stash.peer);
+    }
+    for (int i = 0; i < s_stash.num_cccds; i++) {
+        ble_store_write_cccd(&s_stash.cccds[i]);
+    }
+    ESP_LOGW(TAG, "Pairing again did not finish: the stored PC keeps its old bond");
+}
+
+// ----------------------------------------------------------------
+
 static void on_encrypted(conn_t *c)
 {
     struct ble_gap_conn_desc desc;
@@ -221,26 +309,37 @@ static void on_encrypted(conn_t *c)
     // Without a PIN (Just Works) anyone nearby could receive the keystrokes.
     if (!desc.sec_state.authenticated || desc.sec_state.key_size < 16) {
         ble_store_util_delete_peer(&desc.peer_id_addr);
+        stash_finish(c->handle, true);
         reject(c->handle, "no PIN");
         return;
     }
+    stash_finish(c->handle, s_stash.valid && ble_addr_cmp(&s_stash.addr, &desc.peer_id_addr) != 0);
+    const bool with_pin = c->pair_slot >= 0;
     int slot = slots_find(&desc.peer_id_addr);
     if (slot < 0) {
-        slot = s_pair_slot >= 0 ? s_pair_slot : slots_last_free();
+        // The slot shown when the PIN was typed, even if pairing mode timed out since.
+        slot = slots_is_free(c->pair_slot) ? c->pair_slot : slots_is_free(s_pair_slot) ? s_pair_slot : slots_last_free();
         if (slot < 0) {
             ble_store_util_delete_peer(&desc.peer_id_addr);
             reject(c->handle, "all slots are taken");
             return;
         }
         slots_set(slot, &desc.peer_id_addr);
-        if (s_pair_slot >= 0) {
-            ble_hid_pairing_stop();
-        }
+    }
+    c->pair_slot = -1;
+    if (with_pin && s_pair_slot >= 0) {
+        ble_hid_pairing_stop();
     }
     c->slot = slot;
     c->secure = true;
     ESP_LOGI(TAG, "Slot %d: encrypted", slot + 1);
     notify_changed(c);
+}
+
+static uint8_t sub_bit(uint16_t attr)
+{
+    return attr == gatt_h_keyboard ? SUB_KEYBOARD : attr == gatt_h_consumer ? SUB_CONSUMER
+           : attr == gatt_h_mouse ? SUB_MOUSE : 0;
 }
 
 static int gap_event(struct ble_gap_event *event, void *arg)
@@ -267,6 +366,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         if (c) {
             ESP_LOGW(TAG, "Slot %d: disconnected, reason 0x%x", c->slot + 1, event->disconnect.reason);
             end_passkey(c->handle);
+            stash_finish(c->handle, true); // still there: the new pairing did not finish
             clear_conn(c);
             notify_changed(c);
         }
@@ -292,15 +392,19 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         c = find_conn(event->enc_change.conn_handle);
         if (event->enc_change.status != 0) {
             ESP_LOGW(TAG, "Encryption failed: %d", event->enc_change.status);
+            stash_finish(event->enc_change.conn_handle, true);
         } else if (c) {
             on_encrypted(c);
         }
         break;
 
-    case BLE_GAP_EVENT_SUBSCRIBE:
+    case BLE_GAP_EVENT_SUBSCRIBE: {
         c = find_conn(event->subscribe.conn_handle);
-        if (c && event->subscribe.attr_handle == gatt_h_keyboard) {
-            c->subscribed = event->subscribe.cur_notify;
+        const uint8_t bit = sub_bit(event->subscribe.attr_handle);
+        if (c && bit) {
+            c->subs = event->subscribe.cur_notify ? c->subs | bit : c->subs & ~bit;
+        }
+        if (c && bit == SUB_KEYBOARD) { // the keyboard report decides when the PC is ready
             notify_changed(c);
             if (is_ready(c)) {
                 c->params_tries = 0;
@@ -308,31 +412,41 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
         }
         break;
+    }
 
-    case BLE_GAP_EVENT_PASSKEY_ACTION:
-        if (s_pair_slot < 0) {
+    case BLE_GAP_EVENT_PASSKEY_ACTION: {
+        c = find_conn(event->passkey.conn_handle);
+        const int pair_slot = s_pair_slot;
+        if (pair_slot < 0 || !c) {
             reject(event->passkey.conn_handle, "not in pairing mode");
         } else if (event->passkey.params.action == BLE_SM_IOACT_INPUT) {
+            c->pair_slot = pair_slot;
+            portENTER_CRITICAL(&s_state_lock);
             s_passkey = 0;
             s_passkey_digits = 0;
             s_passkey_conn = event->passkey.conn_handle;
+            portEXIT_CRITICAL(&s_state_lock);
             router_passkey_started(); // the active PC must not keep a key held during the PIN
-            ESP_LOGW(TAG, "PAIRING slot %d: type the PIN shown by the PC, then Enter", s_pair_slot + 1);
+            ESP_LOGW(TAG, "PAIRING slot %d: type the PIN shown by the PC, then Enter", pair_slot + 1);
         }
         break;
+    }
 
-    case BLE_GAP_EVENT_REPEAT_PAIRING:
-        // The PC forgot the old bond. Pair again (still with a PIN) on the same slot.
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        // The PC forgot the old bond: it pairs again, still with a PIN and only in pairing mode.
+        // The old bond is kept aside until then (see stash_bond); the slot stays as it is.
         if (s_pair_slot < 0 || ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0) {
             return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
         const int old_slot = slots_find(&desc.peer_id_addr);
-        if (old_slot >= 0) {
-            slots_clear(old_slot);
-            s_pair_slot = old_slot;
+        if (ble_hid_slot_ready(old_slot)) { // that PC is connected right now: someone else uses its address
+            reject(event->repeat_pairing.conn_handle, "address of a connected PC");
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
+        stash_bond(event->repeat_pairing.conn_handle, &desc.peer_id_addr);
         ble_store_util_delete_peer(&desc.peer_id_addr);
         return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
 
     default:
         break;
@@ -340,11 +454,15 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
-void ble_hid_tick(void)
+// Runs in the NimBLE host task, the only one that changes s_conns.
+static void tick(struct ble_npl_event *ev)
 {
     const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_state_lock);
+    const int64_t deadline = s_pair_deadline;
+    portEXIT_CRITICAL(&s_state_lock);
     // A PIN being typed finishes first, so the PC lands on the slot whose color was shown.
-    if (s_pair_slot >= 0 && now > s_pair_deadline && !ble_hid_passkey_active()) {
+    if (s_pair_slot >= 0 && now > deadline && !ble_hid_passkey_active()) {
         ESP_LOGW(TAG, "Pairing timed out");
         ble_hid_pairing_stop();
     }
@@ -354,18 +472,28 @@ void ble_hid_tick(void)
             tune_interval(c);
         }
     }
+    const bool pairing = s_pair_slot >= 0;
     for (int i = 0; i < MAX_CONNS; i++) {
         conn_t *c = &s_conns[i];
-        if (c->handle != BLE_HS_CONN_HANDLE_NONE && !c->secure && now - c->since > UNSECURED_TIMEOUT_US) {
+        const int64_t limit = pairing || c->pair_slot >= 0 ? PAIRING_UNSECURED_US : UNSECURED_TIMEOUT_US;
+        if (c->handle != BLE_HS_CONN_HANDLE_NONE && !c->secure && now - c->since > limit) {
             c->since = now;
             reject(c->handle, "not encrypted");
         }
     }
 }
 
+void ble_hid_tick(void)
+{
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_tick_event); // ignored if still queued
+}
+
 void ble_hid_pairing_start(int slot)
 {
-    s_pair_deadline = esp_timer_get_time() + PAIRING_TIMEOUT_MS * 1000LL;
+    const int64_t deadline = esp_timer_get_time() + PAIRING_TIMEOUT_MS * 1000LL;
+    portENTER_CRITICAL(&s_state_lock);
+    s_pair_deadline = deadline;
+    portEXIT_CRITICAL(&s_state_lock);
     s_pair_slot = slot;
     ESP_LOGI(TAG, "Pairing started for slot %d", slot + 1);
     restart_advertising();
@@ -402,12 +530,19 @@ void ble_hid_forget_all(void)
 
 bool ble_hid_passkey_active(void)
 {
-    return s_passkey_conn != BLE_HS_CONN_HANDLE_NONE;
+    portENTER_CRITICAL(&s_state_lock);
+    const bool active = s_passkey_conn != BLE_HS_CONN_HANDLE_NONE;
+    portEXIT_CRITICAL(&s_state_lock);
+    return active;
 }
 
 bool ble_hid_passkey_recent(void)
 {
-    return ble_hid_passkey_active() || esp_timer_get_time() - s_passkey_ended < PASSKEY_AFTERMATH_US;
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_state_lock);
+    const bool recent = s_passkey_conn != BLE_HS_CONN_HANDLE_NONE || now - s_passkey_ended < PASSKEY_AFTERMATH_US;
+    portEXIT_CRITICAL(&s_state_lock);
+    return recent;
 }
 
 void ble_hid_passkey_key(uint8_t usage)
@@ -418,18 +553,32 @@ void ble_hid_passkey_key(uint8_t usage)
     } else if (usage >= 0x59 && usage <= 0x62) { // numpad
         digit = (usage - 0x59 + 1) % 10;
     }
-    if (digit >= 0 && s_passkey_digits < 6) {
-        s_passkey = s_passkey * 10 + digit;
-        s_passkey_digits++;
-    } else if (usage == 0x2A && s_passkey_digits > 0) { // Backspace
-        s_passkey /= 10;
-        s_passkey_digits--;
-    } else if (usage == 0x28 || usage == 0x58) { // Enter
-        struct ble_sm_io io = {.action = BLE_SM_IOACT_INPUT, .passkey = s_passkey};
-        const uint16_t conn = s_passkey_conn;
-        end_passkey(conn);
+    const bool enter = usage == 0x28 || usage == 0x58;
+    struct ble_sm_io io = {.action = BLE_SM_IOACT_INPUT};
+    uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
+    int digits = 0;
+    portENTER_CRITICAL(&s_state_lock);
+    if (s_passkey_conn != BLE_HS_CONN_HANDLE_NONE) {
+        if (digit >= 0 && s_passkey_digits < PASSKEY_DIGITS) {
+            s_passkey = s_passkey * 10 + digit;
+            s_passkey_digits++;
+        } else if (usage == 0x2A && s_passkey_digits > 0) { // Backspace
+            s_passkey /= 10;
+            s_passkey_digits--;
+        } else if (enter && s_passkey_digits == PASSKEY_DIGITS) { // the PC always shows 6 digits
+            io.passkey = s_passkey;
+            conn = s_passkey_conn;
+            s_passkey_conn = BLE_HS_CONN_HANDLE_NONE;
+            s_passkey_ended = esp_timer_get_time();
+        }
+        digits = s_passkey_digits;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+    if (conn != BLE_HS_CONN_HANDLE_NONE) {
         const int rc = ble_sm_inject_io(conn, &io);
-        ESP_LOGI(TAG, "PIN sent (%d digits), result %d", s_passkey_digits, rc);
+        ESP_LOGI(TAG, "PIN sent, result %d", rc);
+    } else if (enter) {
+        ESP_LOGW(TAG, "The PIN has %d digits, %d typed: Enter ignored", PASSKEY_DIGITS, digits);
     }
 }
 
@@ -456,6 +605,9 @@ static bool notify(int slot, uint16_t attr, const void *data, uint16_t len)
 {
     const conn_t *c = find_slot(slot);
     const uint16_t handle = c ? c->handle : BLE_HS_CONN_HANDLE_NONE;
+    if (c && !(c->subs & sub_bit(attr))) {
+        return true; // the PC did not ask for this report: nothing to send
+    }
     struct ble_gap_conn_desc desc;
     if (handle == BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_find(handle, &desc) != 0
             || !desc.sec_state.authenticated || slots_find(&desc.peer_id_addr) != slot) {
@@ -519,6 +671,13 @@ static void on_sync(void)
 static void on_reset(int reason)
 {
     ESP_LOGE(TAG, "BLE stack reset: %d", reason);
+    // NimBLE reports a disconnect for each link before this; clear anything left all the same.
+    for (int i = 0; i < MAX_CONNS; i++) {
+        end_passkey(s_conns[i].handle);
+        clear_conn(&s_conns[i]);
+    }
+    s_stash.valid = false;
+    switcher_hosts_changed(-1);
 }
 
 static void host_task(void *arg)
@@ -536,6 +695,7 @@ void ble_hid_start(void)
     s_adv_lock = xSemaphoreCreateMutex();
     assert(s_adv_lock);
     ESP_ERROR_CHECK(nimble_port_init());
+    ble_npl_event_init(&s_tick_event, tick, NULL);
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
@@ -557,13 +717,18 @@ void ble_hid_start(void)
 
 void ble_hid_log_health(void)
 {
-    char line[120];
-    int n = 0;
+    char line[160];
+    size_t n = 0;
     for (int i = 0; i < MAX_CONNS; i++) {
         const conn_t *c = &s_conns[i];
         if (c->handle != BLE_HS_CONN_HANDLE_NONE) {
-            n += snprintf(line + n, sizeof(line) - n, " slot%d%s%s/%uus", c->slot + 1, c->secure ? "" : "-unsecured",
-                          c->subscribed ? "" : "-unsubscribed", (unsigned)c->interval_us);
+            // snprintf returns the length it wanted: once the line is full, n stays at its end.
+            const int w = snprintf(line + n, sizeof(line) - n, " slot%d%s/%x/%uus", c->slot + 1,
+                                   c->secure ? "" : "-unsecured", c->subs, (unsigned)c->interval_us);
+            if (w < 0) {
+                break;
+            }
+            n = n + w < sizeof(line) ? n + w : sizeof(line) - 1;
         }
     }
     ESP_LOGI(TAG, "health: connections%s", n ? line : " none");

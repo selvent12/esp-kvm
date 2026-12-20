@@ -11,20 +11,31 @@
 #define USAGE_WHEEL 0x38
 #define USAGE_AC_PAN 0x238
 
-#define MAX_USAGES 16
+#define MAX_USAGES 32  // usages listed before one Main item (multimedia keyboards list many)
+#define STACK_DEPTH 4  // Push/Pop of the global items
 
 static bool is_wanted(uint16_t page)
 {
     return page == PAGE_DESKTOP || page == PAGE_KEYBOARD || page == PAGE_BUTTON || page == PAGE_CONSUMER;
 }
 
+// Global items: they stay until changed, and Push/Pop saves and restores them.
+typedef struct {
+    uint16_t page;
+    uint8_t id;
+    uint32_t size, count; // Report Size can be up to 32 bits wide in the descriptor
+    int32_t logical_min, logical_max_s;
+    uint32_t logical_max_u;
+    bool has_max;
+} globals_t;
+
 void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
 {
     memset(out, 0, sizeof(*out));
-    uint16_t offsets[256] = {0}; // current input offset, per report ID
-    uint16_t page = 0, count = 0;
-    uint8_t size = 0, id = 0;
-    int32_t logical_min = 0;
+    uint16_t offsets[256] = {0}; // current input offset, per report ID (saturates at 0xFFFF)
+    globals_t g = {0};
+    globals_t stack[STACK_DEPTH];
+    int depth = 0;
     // Local usages are kept as written; a 1- or 2-byte usage takes the Usage Page that is
     // current at the Main item, which may come after the Usage item.
     uint32_t usages[MAX_USAGES];
@@ -55,11 +66,22 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
 
         const uint8_t item = prefix & 0xFC;
         switch (item) {
-        case 0x04: page = u; break;
-        case 0x14: logical_min = s; break;
-        case 0x74: size = u; break;
-        case 0x94: count = u; break;
-        case 0x84: id = u; out->has_report_id = true; break;
+        case 0x04: g.page = u; break;
+        case 0x14: g.logical_min = s; break;
+        case 0x24: g.logical_max_s = s; g.logical_max_u = u; g.has_max = true; break;
+        case 0x74: g.size = u; break;
+        case 0x94: g.count = u; break;
+        case 0x84: g.id = u; out->has_report_id = true; break;
+        case 0xA4: // Push
+            if (depth < STACK_DEPTH) {
+                stack[depth++] = g;
+            }
+            break;
+        case 0xB4: // Pop
+            if (depth > 0) {
+                g = stack[--depth];
+            }
+            break;
         case 0x08:
             if (num_usages < MAX_USAGES) {
                 usage_ext[num_usages] = n == 4;
@@ -76,31 +98,39 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
         }
 
         if (item == 0x80) { // Input
+            const uint16_t page = g.page;
+            const uint32_t size = g.size, count = g.count;
             for (int k = 0; k < num_usages; k++) {
                 usages[k] = usage_ext[k] ? usages[k] : ((uint32_t)page << 16 | (usages[k] & 0xFFFF));
             }
             const uint32_t range_start = usage_min_ext ? usage_min : ((uint32_t)page << 16 | (usage_min & 0xFFFF));
             const bool constant = u & 1, variable = u & 2;
+            // Logical Maximum is read as unsigned unless the minimum is negative (common practice).
+            const int32_t logical_max = !g.has_max ? INT32_MAX : g.logical_min < 0 ? g.logical_max_s
+                                        : g.logical_max_u > INT32_MAX ? INT32_MAX : (int32_t)g.logical_max_u;
             // Items with individual usages (X, Y, wheel) become separate fields.
             const bool split = variable && !has_range && num_usages > 0;
             // An array listing its usages one by one: the value picks one from the list.
             const bool listed = !variable && !has_range && num_usages > 0;
-            const int parts = split ? count : 1;
-            for (int p = 0; p < parts && !constant; p++) {
+            const uint32_t parts = !split ? 1 : count < HID_MAX_FIELDS ? count : HID_MAX_FIELDS;
+            for (uint32_t p = 0; p < parts && !constant; p++) {
                 const uint32_t usage = has_range ? range_start
-                                       : num_usages ? usages[p < num_usages ? p : num_usages - 1]
+                                       : num_usages ? usages[p < (uint32_t)num_usages ? p : (uint32_t)num_usages - 1]
                                        : (uint32_t)page << 16;
-                if (!is_wanted(usage >> 16) || out->num_fields >= HID_MAX_FIELDS || size == 0 || size > 32) {
+                const uint32_t offset = offsets[g.id] + (split ? p * size : 0);
+                if (!is_wanted(usage >> 16) || out->num_fields >= HID_MAX_FIELDS || size == 0 || size > 32
+                        || offset > 0xFFFF) {
                     continue;
                 }
                 hid_field_t field = {
-                    .report_id = id,
+                    .report_id = g.id,
                     .size = size,
-                    .offset = offsets[id] + (split ? p * size : 0),
-                    .count = split ? 1 : count,
+                    .offset = offset,
+                    .count = split ? 1 : count > 0xFFFF ? 0xFFFF : count,
                     .page = usage >> 16,
                     .usage = usage & 0xFFFF,
-                    .logical_min = logical_min,
+                    .logical_min = g.logical_min,
+                    .logical_max = logical_max,
                     .variable = variable,
                 };
                 if (listed) {
@@ -113,7 +143,8 @@ void hid_parse_descriptor(const uint8_t *desc, size_t len, hid_layout_t *out)
                 }
                 out->fields[out->num_fields++] = field;
             }
-            offsets[id] += (uint16_t)size * count;
+            const uint64_t end = offsets[g.id] + (uint64_t)size * count;
+            offsets[g.id] = end > 0xFFFF ? 0xFFFF : end;
         }
         if ((prefix & 0x0C) == 0x00) { // every Main item clears the local state
             num_usages = 0;
@@ -166,9 +197,13 @@ bool hid_decode_report(const hid_layout_t *layout, const uint8_t *data, size_t l
         for (uint16_t i = 0; i < fd->count; i++) {
             const int32_t v = get_bits(data, len, fd->offset + (uint32_t)i * fd->size, fd->size, fd->logical_min < 0);
             // Array: the value is an index into the usages. Variable: the position gives the usage.
+            // In an array, a value outside Logical Min..Max means "nothing" (no key in this slot).
+            const bool in_range = fd->logical_max < fd->logical_min || (v >= fd->logical_min && v <= fd->logical_max);
             uint16_t usage;
             if (fd->variable) {
                 usage = fd->usage + i;
+            } else if (!in_range) {
+                usage = 0;
             } else if (fd->list_len) {
                 const int32_t index = v - fd->logical_min;
                 usage = index >= 0 && index < fd->list_len ? layout->listed[fd->list_start + index] : 0;

@@ -2,3 +2,5 @@
 /firmware/managed_components/
 /firmware/sdkconfig
 /firmware/sdkconfig.old
+/firmware/test/test_hid_parser
+/firmware/test/test_hid_parser.exe

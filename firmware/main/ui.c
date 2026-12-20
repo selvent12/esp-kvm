@@ -29,27 +29,46 @@ static const color_t SLOT_COLOR[MAX_HOSTS] = SLOT_COLORS;
 static const color_t OFF = {0, 0, 0}, WHITE = {50, 50, 50}, YELLOW = {100, 70, 0}, RED = {100, 0, 0};
 static const color_t ORANGE = {100, 25, 0};
 
-static int64_t s_full_until;   // pairing requested, but all slots are taken
-static int64_t s_erased_until; // confirmation after erasing
-// Keyboard erase, set from the USB input task and carried out in ui_task.
-static volatile int64_t s_erase_armed_until;
-static volatile int s_erase_slot = -1, s_erase_request = -1;
+// Set from the USB input task and read in ui_task. 64-bit values are not written in one step
+// on this 32-bit CPU, so they go through s_lock.
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_full_until;        // pairing requested, but all slots are taken
+static int64_t s_erase_armed_until; // keyboard erase waiting for its confirmation
+static int s_erase_slot = -1;
+static volatile int s_erase_request = -1; // carried out in ui_task
+static int64_t s_erased_until; // confirmation after erasing (ui_task only)
 
 static int64_t now_ms(void)
 {
     return esp_timer_get_time() / 1000;
 }
 
+static int64_t read_time(const int64_t *t)
+{
+    portENTER_CRITICAL(&s_lock);
+    const int64_t v = *t;
+    portEXIT_CRITICAL(&s_lock);
+    return v;
+}
+
 void ui_erase_key(void)
 {
     const int64_t now = now_ms();
     const int active = switcher_active();
-    if (now < s_erase_armed_until && s_erase_slot == active) {
+    bool erase = false, armed = false;
+    portENTER_CRITICAL(&s_lock);
+    if (active >= 0 && now < s_erase_armed_until && s_erase_slot == active) {
         s_erase_armed_until = 0;
-        s_erase_request = active;
+        erase = true;
     } else if (active >= 0) {
         s_erase_slot = active;
         s_erase_armed_until = now + ERASE_CONFIRM_MS;
+        armed = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (erase) {
+        s_erase_request = active;
+    } else if (armed) {
         ESP_LOGW(TAG, "Press Ctrl+Alt+Shift+Backspace again to erase slot %d", active + 1);
     }
 }
@@ -61,7 +80,10 @@ void ui_pairing_key(void)
     if (slot >= 0) {
         ble_hid_pairing_start(slot);
     } else {
-        s_full_until = now_ms() + NOTICE_MS;
+        const int64_t until = now_ms() + NOTICE_MS;
+        portENTER_CRITICAL(&s_lock);
+        s_full_until = until;
+        portEXIT_CRITICAL(&s_lock);
         ESP_LOGW(TAG, "All slots are taken; erase one first");
     }
 }
@@ -83,9 +105,13 @@ static int poll_button(void)
         ESP_LOGW(TAG, "Erasing all stored PCs");
         ble_hid_forget_all();
         s_erased_until = now_ms() + NOTICE_MS;
-    } else if (released >= BUTTON_ERASE_MS && switcher_active() >= 0) {
-        ble_hid_forget(switcher_active());
-        s_erased_until = now_ms() + NOTICE_MS;
+    } else if (released >= BUTTON_ERASE_MS) {
+        // One read: the PC may disconnect (NimBLE runs at a higher priority) between two.
+        const int active = switcher_active();
+        if (active >= 0) {
+            ble_hid_forget(active);
+            s_erased_until = now_ms() + NOTICE_MS;
+        }
     }
     return 0;
 }
@@ -107,23 +133,24 @@ static color_t pick_color(int held, int64_t now)
     if (held >= BUTTON_ERASE_MS) {
         return WHITE;
     }
-    if (now < s_erase_armed_until) {
+    if (now < read_time(&s_erase_armed_until)) {
         return fast ? RED : OFF;
     }
     const int pairing = ble_hid_pairing_slot();
     if (pairing >= 0) {
         return fast ? SLOT_COLOR[pairing] : OFF;
     }
-    if (now < s_full_until) {
+    if (now < read_time(&s_full_until)) {
         return fast ? YELLOW : OFF;
     }
+    const bool receiver_missing = !usb_input_ok() && now % 2000 < 100;
     if (active < 0) {
-        return now / 1000 % 2 ? WHITE : OFF;
+        return receiver_missing ? YELLOW : now / 1000 % 2 ? WHITE : OFF;
     }
     if (now - switched_at < 400) { // confirmation: blink twice after a switch
         return (now - switched_at) / 100 % 2 ? SLOT_COLOR[active] : OFF;
     }
-    if (!usb_input_ok() && now % 2000 < 100) {
+    if (receiver_missing) {
         return YELLOW;
     }
     const int battery = battery_percent(), phase = now % 10000;

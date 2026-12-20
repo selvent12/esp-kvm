@@ -16,6 +16,7 @@ typedef struct {
     bool is_consumer;
     uint8_t keyboard[8];
     uint16_t consumer;
+    uint32_t gen; // target generation it was meant for
 } key_event_t;
 
 typedef struct {
@@ -39,13 +40,18 @@ static uint16_t s_buttons, s_raw_buttons;
 
 static volatile int s_want = -1;    // requested slot
 static int s_target = -1;           // slot tx_task is sending to
+
+// s_lock guards what usb_input (input_task) and tx_task share: the held state, what is hidden
+// from the PC, the wanted state, the mouse ring and the target generation.
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+// Counts target switches. Key events carry it, so tx_task drops those decided for the old PC.
+static uint32_t s_gen;
 // After a switch, anything already held down stays hidden from the new PC until released.
-static volatile bool s_ignore_keys;
-static volatile uint16_t s_ignore_buttons;
+static bool s_ignore_keys;
+static uint16_t s_ignore_buttons;
 
 static QueueHandle_t s_keys;
 static TaskHandle_t s_tx_task;
-static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 // The state the PC should end up with. If the key queue overflows (BLE stalled),
 // tx_task sends this once it can, so a dropped release cannot leave a key held.
 static uint8_t s_wanted_keyboard[8];
@@ -86,29 +92,32 @@ static int find_hotkey(const uint8_t *report)
     return pressed_now(report, KEY_P) ? HOTKEY_PAIRING : pressed_now(report, KEY_BACKSPACE) ? HOTKEY_ERASE : -1;
 }
 
+// ev->gen: the generation the event was decided in; after a switch since then it is dropped.
 static void queue_event(const key_event_t *ev)
 {
     portENTER_CRITICAL(&s_lock);
-    if (ev->is_consumer) {
+    const bool current = ev->gen == s_gen;
+    if (current && ev->is_consumer) {
         s_wanted_consumer = ev->consumer;
-    } else {
+    } else if (current) {
         memcpy(s_wanted_keyboard, ev->keyboard, sizeof(s_wanted_keyboard));
     }
     portEXIT_CRITICAL(&s_lock);
-    if (xQueueSend(s_keys, ev, pdMS_TO_TICKS(10)) != pdTRUE) {
+    if (current && xQueueSend(s_keys, ev, pdMS_TO_TICKS(10)) != pdTRUE) {
         s_resync = true;
     }
 }
 
-static void queue_keyboard(const uint8_t *report)
+static void queue_keyboard(const uint8_t *report, uint32_t gen)
 {
-    key_event_t ev = {.is_consumer = false};
+    key_event_t ev = {.is_consumer = false, .gen = gen};
     memcpy(ev.keyboard, report, sizeof(ev.keyboard));
     queue_event(&ev);
 }
 
 static void update_keyboard(void)
 {
+    static const uint8_t none[8];
     uint8_t merged[8] = {0};
     int n = 0;
     for (int s = 0; s < ROUTER_MAX_SOURCES; s++) {
@@ -119,41 +128,53 @@ static void update_keyboard(void)
             }
         }
     }
+    // s_keyboard is written only here (input_task), so it is read without the lock.
     if (memcmp(merged, s_keyboard, sizeof(merged)) == 0) {
         return;
     }
-    if (ble_hid_passkey_recent()) {
-        // The pairing PIN stays in the device and never reaches a PC, nor do keys typed
-        // just after it (a failed pairing, or Enter rolled over the last digit).
-        if (ble_hid_passkey_active()) {
-            for (int k = 2; k < 8; k++) {
-                if (merged[k] && !contains(s_keyboard + 2, 6, merged[k])) {
-                    ble_hid_passkey_key(merged[k]);
-                }
+    const bool held = memcmp(merged, none, sizeof(none)) != 0;
+    const bool passkey_recent = ble_hid_passkey_recent();
+    if (passkey_recent && ble_hid_passkey_active()) {
+        // The pairing PIN stays in the device and never reaches a PC.
+        for (int k = 2; k < 8; k++) {
+            if (merged[k] && !contains(s_keyboard + 2, 6, merged[k])) {
+                ble_hid_passkey_key(merged[k]);
             }
         }
-        s_ignore_keys = true; // afterwards, anything still held stays hidden until released
+    }
+    const int hotkey = find_hotkey(merged); // compares with s_keyboard, so before it changes
+
+    // The decision and the new held state are one step for switch_target (tx_task).
+    bool send = false, is_hotkey = false;
+    portENTER_CRITICAL(&s_lock);
+    const uint32_t gen = s_gen;
+    if (passkey_recent) {
+        // Nor do keys typed just after the PIN (a failed pairing, or Enter rolled over the
+        // last digit): what is still held afterwards stays hidden until released.
+        s_ignore_keys = held;
     } else if (s_ignore_keys) {
-        static const uint8_t none[8];
-        s_ignore_keys = memcmp(merged, none, sizeof(none)) != 0;
+        s_ignore_keys = held;
+    } else if (hotkey >= 0) { // the hotkey never reaches the PC; modifiers already sent are released
+        s_ignore_keys = true;
+        is_hotkey = true;
     } else {
-        const int hotkey = find_hotkey(merged);
-        if (hotkey >= 0) { // the hotkey never reaches the PC; modifiers already sent are released
-            s_ignore_keys = true;
-            queue_keyboard((const uint8_t[8]) {0});
-            memcpy(s_keyboard, merged, sizeof(merged));
-            if (hotkey == HOTKEY_PAIRING) {
-                ui_pairing_key();
-            } else if (hotkey == HOTKEY_ERASE) {
-                ui_erase_key();
-            } else {
-                switcher_select(hotkey);
-            }
-            return;
-        }
-        queue_keyboard(merged);
+        send = true;
     }
     memcpy(s_keyboard, merged, sizeof(merged));
+    portEXIT_CRITICAL(&s_lock);
+
+    if (send) {
+        queue_keyboard(merged, gen);
+    } else if (is_hotkey) {
+        queue_keyboard(none, gen);
+        if (hotkey == HOTKEY_PAIRING) {
+            ui_pairing_key();
+        } else if (hotkey == HOTKEY_ERASE) {
+            ui_erase_key();
+        } else {
+            switcher_select(hotkey);
+        }
+    }
 }
 
 static void update_consumer(void)
@@ -164,7 +185,10 @@ static void update_consumer(void)
     }
     if (merged != s_consumer) {
         s_consumer = merged;
-        const key_event_t ev = {.is_consumer = true, .consumer = merged};
+        portENTER_CRITICAL(&s_lock);
+        const uint32_t gen = s_gen;
+        portEXIT_CRITICAL(&s_lock);
+        const key_event_t ev = {.is_consumer = true, .consumer = merged, .gen = gen};
         queue_event(&ev);
     }
 }
@@ -175,16 +199,18 @@ static void update_mouse(const hid_input_t *in)
     for (int s = 0; s < ROUTER_MAX_SOURCES; s++) {
         merged |= s_src[s].buttons;
     }
+    const bool moved = in && (in->dx || in->dy || in->wheel || in->pan);
+
+    // One step with switch_target (tx_task), which hides from the new PC what is held now.
+    portENTER_CRITICAL(&s_lock);
     s_raw_buttons = merged;
     s_ignore_buttons &= merged;
     merged &= ~s_ignore_buttons;
-    const bool moved = in && (in->dx || in->dy || in->wheel || in->pan);
     if (merged == s_buttons && !moved) {
+        portEXIT_CRITICAL(&s_lock);
         return;
     }
     s_buttons = merged;
-
-    portENTER_CRITICAL(&s_lock);
     mouse_event_t *tail = s_count ? &s_ring[(s_head + s_count - 1) % MOUSE_RING] : NULL;
     // Movement accumulates; a button change gets its own report so no click is lost.
     if (!tail || (tail->buttons != merged && s_count < MOUSE_RING)) {
@@ -270,17 +296,46 @@ static void discard_all(void)
     portEXIT_CRITICAL(&s_lock);
 }
 
+// While the BLE buffers are full. A PC out of range keeps them full until the link times out
+// (4 s), so waiting stops as soon as another PC or the PIN needs tx_task, and after a while.
+#define SEND_RETRY_MS 2
+#define SEND_MAX_WAIT_MS 500
+
+static bool interrupted(int slot)
+{
+    return s_want != slot || s_release_request;
+}
+
+static bool wait_to_resend(int slot, int *tries)
+{
+    if (!ble_hid_slot_ready(slot) || interrupted(slot) || ++*tries > SEND_MAX_WAIT_MS / SEND_RETRY_MS) {
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(SEND_RETRY_MS));
+    return true;
+}
+
+// A key report that could not be sent: the PC gets the whole state again later (send_wanted),
+// so no key stays held there. After a switch, release_all has done that already.
 static void send_keyboard(int slot, const uint8_t *report)
 {
-    while (!ble_hid_send_keyboard(slot, report) && ble_hid_slot_ready(slot)) {
-        vTaskDelay(pdMS_TO_TICKS(2)); // BLE buffers full
+    int tries = 0;
+    while (!ble_hid_send_keyboard(slot, report)) {
+        if (!wait_to_resend(slot, &tries)) {
+            s_resync = true;
+            return;
+        }
     }
 }
 
 static void send_consumer(int slot, uint16_t usage)
 {
-    while (!ble_hid_send_consumer(slot, usage) && ble_hid_slot_ready(slot)) {
-        vTaskDelay(pdMS_TO_TICKS(2));
+    int tries = 0;
+    while (!ble_hid_send_consumer(slot, usage)) {
+        if (!wait_to_resend(slot, &tries)) {
+            s_resync = true;
+            return;
+        }
     }
 }
 
@@ -311,33 +366,44 @@ static void release_all(int slot)
     }
 }
 
-static void switch_target(int slot)
-{
-    static const uint8_t none[8];
-    s_ignore_keys = memcmp(s_keyboard, none, sizeof(none)) != 0;
-    s_ignore_buttons = s_raw_buttons;
-    discard_all();
-    release_all(s_target);
-    s_target = slot;
-}
-
 // Only one mouse report waits at the radio. The next one leaves just before the PC listens,
 // so it carries the latest movement and no latency builds up.
 #define SEND_AHEAD_US 5000
 
 static int s_radio_busy; // packets waiting at the radio at the last check
+static int64_t s_mouse_done, s_mouse_checked;
+
+static void switch_target(int slot)
+{
+    static const uint8_t none[8];
+    xQueueReset(s_keys); // what input_task queues until s_gen changes is dropped on receipt
+    portENTER_CRITICAL(&s_lock);
+    s_gen++; // events decided before this moment were for the old PC
+    s_ignore_keys = memcmp(s_keyboard, none, sizeof(none)) != 0;
+    s_ignore_buttons = s_raw_buttons;
+    s_buttons = 0; // what the new PC sees as held
+    s_count = 0;
+    memset(s_wanted_keyboard, 0, sizeof(s_wanted_keyboard));
+    s_wanted_consumer = 0;
+    s_resync = false;
+    portEXIT_CRITICAL(&s_lock);
+    release_all(s_target);
+    s_target = slot;
+    s_radio_busy = 0;
+    s_mouse_done = s_mouse_checked = 0; // the first movement goes out right away
+}
 
 static bool mouse_time(int slot)
 {
-    static int64_t done, checked;
+    int64_t *const done = &s_mouse_done, *const checked = &s_mouse_checked;
     const int64_t now = esp_timer_get_time(), interval = ble_hid_interval_us(slot);
     const int n = ble_hid_outstanding(slot);
     if (n == 0 && s_radio_busy > 0) {
-        done = now - checked > 2 * interval ? 0 : now; // after a pause, send right away
+        *done = now - *checked > 2 * interval ? 0 : now; // after a pause, send right away
     }
     s_radio_busy = n;
-    checked = now;
-    return n == 0 && now - done >= interval - SEND_AHEAD_US;
+    *checked = now;
+    return n == 0 && now - *done >= interval - SEND_AHEAD_US;
 }
 
 static volatile uint32_t s_tx_loops, s_sent_keys, s_sent_mouse; // for the health log
@@ -346,7 +412,7 @@ static void tx_task(void *arg)
 {
     while (true) {
         s_tx_loops++;
-        ulTaskNotifyTake(pdTRUE, s_count ? 1 : portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, s_count || s_resync ? 1 : portMAX_DELAY); // resync: a send failed
         if (s_want != s_target) {
             switch_target(s_want);
         }
@@ -361,23 +427,35 @@ static void tx_task(void *arg)
             send_wanted(slot);
         }
         key_event_t ev;
-        while (xQueueReceive(s_keys, &ev, 0)) {
+        while (!interrupted(slot) && xQueueReceive(s_keys, &ev, 0)) {
+            portENTER_CRITICAL(&s_lock);
+            const bool stale = ev.gen != s_gen;
+            portEXIT_CRITICAL(&s_lock);
+            if (stale) {
+                continue; // decided for the previous PC
+            }
             if (ev.is_consumer) {
                 send_consumer(slot, ev.consumer);
             } else {
                 send_keyboard(slot, ev.keyboard);
                 s_sent_keys++;
             }
+            if (s_resync) {
+                // Not sent: the rest of the queue is in the wanted state too, sent once below.
+                xQueueReset(s_keys);
+                break;
+            }
         }
-        if (s_resync) {
+        if (s_resync && !interrupted(slot)) {
             s_resync = false;
             send_wanted(slot);
         }
         ble_mouse_report_t report;
-        if (s_count && mouse_time(slot) && pop_mouse(&report)) {
+        if (!interrupted(slot) && s_count && mouse_time(slot) && pop_mouse(&report)) {
             s_sent_mouse++;
-            while (!ble_hid_send_mouse(slot, &report) && ble_hid_slot_ready(slot)) {
-                vTaskDelay(pdMS_TO_TICKS(2));
+            int tries = 0;
+            while (!ble_hid_send_mouse(slot, &report) && wait_to_resend(slot, &tries)) {
+                // movement that cannot leave in time is dropped
             }
             s_radio_busy = 1;
         }

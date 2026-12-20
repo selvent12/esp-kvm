@@ -54,7 +54,7 @@ Replace `PORT` with the board's serial port, for example `COM7` or `/dev/ttyACM0
 1. Press **Ctrl+Alt+Shift+P** on the keyboard and release all keys. The LED blinks quickly in the color of the first free slot.
 2. To use a different slot, press the shortcut again until the LED shows the color you want.
 3. On the computer, add a Bluetooth device and choose **ESP-KVM**. You have 2 minutes.
-4. Type the PIN shown by the computer **on the keyboard connected to the ESP32**, then press Enter. You have about 30 seconds.
+4. Type the PIN shown by the computer **on the keyboard connected to the ESP32**, then press Enter. You have about 30 seconds. Enter is accepted only after all 6 digits; Backspace corrects a digit.
 
 The computer reconnects by itself from then on. Repeat these steps for each computer.
 
@@ -96,7 +96,7 @@ The device name, colors, LED brightness, number of computers and button timings 
 
 - **ESP-KVM is not in the Bluetooth list.** It only shows up in pairing mode. Press Ctrl+Alt+Shift+P first.
 - **No computer is connected and the keyboard does nothing.** Check that the hub is in the **USB** port and has power. `idf.py monitor` lists every receiver it finds.
-- **The computer was removed and will not pair again.** Start pairing mode, then add the device again. It keeps its old slot.
+- **The computer was removed and will not pair again.** Start pairing mode, then add the device again. It keeps its old slot. If the new pairing is not finished, the old pairing stays valid.
 - **The active computer sleeps, but input does not move to another one.** Some laptops stay connected over Bluetooth while asleep. Switch with the keyboard shortcut.
 - **The mouse stutters.** Move the board closer to the computer and away from USB 3.0 ports and hubs, which can interfere with 2.4 GHz radio.
 - **Pairing fails on an old computer.** ESP-KVM requires Bluetooth LE Secure Connections (Bluetooth 4.2 or newer, Windows 10 or newer).
@@ -108,7 +108,17 @@ The device name, colors, LED brightness, number of computers and button timings 
 - **Battery:** the hub and the two receivers use all 8 USB channels. The mouse receiver's keyboard interface carries nothing but must be read, or the mouse stops. So the firmware reads it with its own USB client, and once an hour lends its channel to the receiver's Logitech HID++ interface for about 10 ms to ask the mouse for its battery level.
 - **Mouse:** movement from a 1000 Hz mouse is added up and sent once per Bluetooth connection interval, just before the computer listens. No movement is lost, and reports do not queue up.
 - **Switching:** all keys and buttons are released on the old computer first, so nothing stays stuck. Switching shortcuts are not typed on any computer.
-- **Security:** new computers are accepted only in pairing mode, only with a PIN and only with Bluetooth LE Secure Connections. Input goes only to the active computer and is never logged; the PIN and anything typed right after it stay in the device.
+- **Security:** new computers are accepted only in pairing mode, only with a PIN and only with Bluetooth LE Secure Connections. Outside pairing mode, a connection that does not encrypt within 5 seconds is dropped. Everything but the device information, battery level included, can only be read by a paired computer. Input goes only to the active computer and is never logged; the PIN and anything typed right after it stay in the device.
+
+## Tests
+
+The HID descriptor parser has a test that runs on a computer, without ESP-IDF:
+
+```sh
+cd firmware/test
+gcc -std=c11 -Wall -Wextra -Werror -I../main test_hid_parser.c ../main/hid_parser.c -o test_hid_parser
+./test_hid_parser
+```
 
 ## License
 

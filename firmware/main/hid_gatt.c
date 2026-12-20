@@ -63,6 +63,12 @@ static int access_leds(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     return os_mbuf_append(ctxt->om, &s_leds, 1) ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
 }
 
+// Everything but Device Information needs the bonded, PIN-authenticated link (on_encrypted drops
+// any other), also the battery level, which a stranger could otherwise read or subscribe to.
+#define F_READ (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_READ_AUTHEN)
+#define F_WRITE_NO_RSP (BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN)
+#define F_NOTIFY (BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC)
+
 #define BLOB(ptr, size) (void *)&(const blob_t){(ptr), (size)}
 #define REPORT_REF(id, type)                                                         \
     (struct ble_gatt_dsc_def[]) {                                                    \
@@ -74,8 +80,7 @@ static int access_leds(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     {                                                                                       \
         .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = read_blob, .arg = BLOB(buf, size), \
         .descriptors = REPORT_REF(id, 1), .val_handle = (handle),                           \
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY |    \
-                 BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC,                                        \
+        .flags = F_READ | F_NOTIFY,                                                         \
     }
 
 static const struct ble_gatt_svc_def SERVICES[] = {
@@ -93,7 +98,7 @@ static const struct ble_gatt_svc_def SERVICES[] = {
         .uuid = BLE_UUID16_DECLARE(0x180F), // Battery
         .characteristics = (struct ble_gatt_chr_def[]) {
             {.uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = read_blob, .arg = BLOB(&s_battery, 1),
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, .val_handle = &s_h_battery},
+             .flags = F_READ | F_NOTIFY, .val_handle = &s_h_battery},
             {0},
         },
     },
@@ -102,18 +107,17 @@ static const struct ble_gatt_svc_def SERVICES[] = {
         .uuid = BLE_UUID16_DECLARE(UUID_HID_SERVICE),
         .characteristics = (struct ble_gatt_chr_def[]) {
             {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = read_blob, .arg = BLOB(&PROTOCOL_REPORT, 1),
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
+             .flags = F_READ | F_WRITE_NO_RSP},
             {.uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = read_blob, .arg = BLOB(REPORT_MAP, sizeof(REPORT_MAP)),
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC},
+             .flags = F_READ},
             {.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = read_blob, .arg = BLOB(HID_INFO, sizeof(HID_INFO)),
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC},
+             .flags = F_READ},
             {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = read_blob, .arg = BLOB(NULL, 0),
-             .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
+             .flags = F_WRITE_NO_RSP},
             INPUT_REPORT(REPORT_KEYBOARD, NO_INPUT, 8, &gatt_h_keyboard),
             {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = access_leds,
              .descriptors = REPORT_REF(REPORT_KEYBOARD, 2),
-             .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE |
-                      BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC},
+             .flags = F_READ | F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE},
             INPUT_REPORT(REPORT_CONSUMER, NO_INPUT, 2, &gatt_h_consumer),
             INPUT_REPORT(REPORT_MOUSE, NO_INPUT, sizeof(ble_mouse_report_t), &gatt_h_mouse),
             {0},

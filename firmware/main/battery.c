@@ -38,6 +38,7 @@ static const char *TAG = "BATT";
 #define REOPEN_US (1000 * MS)
 #define OPEN_GIVE_UP_US (10 * 1000 * MS) // the receiver left before it could be opened
 #define REREAD_US (100 * MS)             // retry reading the keyboard interface after an error
+#define XFER_SIZE 64                     // bytes allocated for each transfer
 
 typedef struct {
     uint8_t len;
@@ -63,8 +64,9 @@ typedef struct {
 static usb_host_client_handle_t s_client;
 static usb_device_handle_t s_dev;
 static uint8_t s_addr, s_kb_iface = 0xFF, s_pp_iface = 0xFF; // receiver waiting to be opened
+static uint8_t s_early_addr, s_early_pp_iface = 0xFF;          // HID++ found before the keyboard interface
 static int64_t s_open_until;
-static volatile bool s_gone;
+static volatile bool s_gone; // the receiver left, or closing it has not finished yet
 static pipe_t s_kb, s_pp;
 static usb_transfer_t *s_ctrl;
 static volatile bool s_ctrl_busy; // cleared only by ctrl_done: the buffer is the controller's until then
@@ -226,28 +228,46 @@ static bool find_in_endpoint(const usb_config_desc_t *cfg, pipe_t *p)
         if (ep && (ep->bEndpointAddress & 0x80) && (ep->bmAttributes & 0x03) == USB_BM_ATTRIBUTES_XFER_INT) {
             p->ep = ep->bEndpointAddress;
             p->mps = ep->wMaxPacketSize & 0x7FF;
-            return true;
+            return p->mps > 0 && p->mps <= XFER_SIZE; // one packet must fit in the transfer buffer
         }
     }
     return false;
 }
 
-static void close_device(void)
+static void reset_pipe(pipe_t *p)
+{
+    p->claimed = p->on = p->busy = p->need_clear = false;
+    p->retry_at = 0;
+}
+
+// false: not closed yet (a transfer or a claim is still pending). s_dev stays, so the handle
+// is not lost, and s_gone makes battery_task try again.
+static bool close_device(void)
 {
     if (s_dev) {
+        for (int i = 0; i < 100 && s_ctrl_busy; i++) {
+            pump(10); // a HID++ request ends within REPLY_TIMEOUT_MS, even with the device gone
+        }
         release(&s_pp);
         release(&s_kb);
-        esp_err_t err = ESP_FAIL;
-        for (int i = 0; i < 10 && err != ESP_OK; i++) {
+        esp_err_t err = s_ctrl_busy ? ESP_ERR_INVALID_STATE : ESP_FAIL;
+        for (int i = 0; i < 10 && err != ESP_OK && !s_ctrl_busy; i++) {
             if ((err = usb_host_device_close(s_client, s_dev)) != ESP_OK) {
                 pump(10);
             }
         }
         ESP_LOGI(TAG, "Receiver closed: %s", esp_err_to_name(err));
+        if (err != ESP_OK) {
+            s_gone = true;
+            return false;
+        }
         s_dev = NULL;
+        reset_pipe(&s_kb); // a closed device has nothing claimed or in flight
+        reset_pipe(&s_pp);
     }
     s_gone = false;
     s_percent = -1;
+    return true;
 }
 
 static bool open_device(void)
@@ -409,14 +429,18 @@ static void handle_found(const found_t *f)
 {
     if (!f->hidpp) {
         if (s_dev) {
-            close_device(); // a new receiver, or the same one replugged
+            close_device(); // a new receiver, or the same one replugged; retried if it fails
         }
         s_addr = f->addr;
         s_kb_iface = f->iface;
-        s_pp_iface = 0xFF;
+        s_pp_iface = s_early_pp_iface != 0xFF && s_early_addr == f->addr ? s_early_pp_iface : 0xFF;
+        s_early_pp_iface = 0xFF;
         s_open_until = esp_timer_get_time() + OPEN_GIVE_UP_US;
-    } else if (f->addr == s_addr && s_pp_iface == 0xFF) {
+    } else if (f->addr == s_addr && s_kb_iface != 0xFF && s_pp_iface == 0xFF) {
         s_pp_iface = f->iface;
+    } else { // the interfaces may come in any order
+        s_early_addr = f->addr;
+        s_early_pp_iface = f->iface;
     }
 }
 
@@ -430,8 +454,8 @@ static void battery_task(void *arg)
             handle_found(&f);
         }
         const int64_t now = esp_timer_get_time();
-        if (s_gone) {
-            close_device();
+        if (s_gone && !close_device()) {
+            continue; // still open: nothing else until it is closed
         }
         const bool waiting = s_kb_iface != 0xFF && s_pp_iface != 0xFF;
         if (!s_dev && waiting && now >= open_at) {
@@ -490,9 +514,9 @@ void battery_start(void)
     s_msgs = xQueueCreate(8, sizeof(hidpp_msg_t));
     s_found = xQueueCreate(8, sizeof(found_t));
     ESP_ERROR_CHECK(usb_host_client_register(&cfg, &s_client));
-    ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &s_kb.xfer));
-    ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &s_pp.xfer));
-    ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &s_ctrl));
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(XFER_SIZE, 0, &s_kb.xfer));
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(XFER_SIZE, 0, &s_pp.xfer));
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(XFER_SIZE, 0, &s_ctrl));
     xTaskCreate(battery_task, "battery", 4096, NULL, 8, NULL);
 }
 

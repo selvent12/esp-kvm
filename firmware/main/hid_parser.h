@@ -14,7 +14,7 @@ typedef struct {
     uint16_t count;
     uint16_t page;
     uint16_t usage;     // first usage
-    int32_t logical_min;
+    int32_t logical_min, logical_max; // max < min: no maximum given
     bool variable;
     uint8_t list_start, list_len; // array with listed usages: value - logical_min indexes layout.listed
 } hid_field_t;
