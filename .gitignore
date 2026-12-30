@@ -4,3 +4,7 @@
 /firmware/sdkconfig.old
 /firmware/test/test_hid_parser
 /firmware/test/test_hid_parser.exe
+/firmware/test/test_router
+/firmware/test/test_router.exe
+/firmware/test/test_usb_input
+/firmware/test/test_usb_input.exe

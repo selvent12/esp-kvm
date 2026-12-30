@@ -9,6 +9,7 @@
 #include "led_strip.h"
 #include "battery.h"
 #include "ble_hid.h"
+#include "health.h"
 #include "router.h"
 #include "config.h"
 #include "slots.h"
@@ -171,13 +172,16 @@ static void log_health(void)
     router_log_health();
     ble_hid_log_health();
     battery_log_health();
+    health_save();
 }
 
 static void ui_task(void *arg)
 {
     led_strip_handle_t led = arg;
     color_t shown = {255, 255, 255};
+    health_watch_task();
     for (uint32_t tick = 0;; tick++) {
+        health_alive();
         const int held = poll_button();
         const int erase = s_erase_request;
         if (erase >= 0) {
@@ -195,7 +199,7 @@ static void ui_task(void *arg)
         if (tick % 10 == 0) {
             ble_hid_tick();
         }
-        if (tick % 500 == 0) {
+        if (tick % 500 == 499) { // not at once: usb_input starts after this task
             log_health();
         }
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));

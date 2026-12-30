@@ -14,6 +14,7 @@
 #include "usb/usb_helpers.h"
 #include "usb/usb_host.h"
 #include "battery.h"
+#include "health.h"
 #include "hid_gatt.h"
 
 static const char *TAG = "BATT";
@@ -30,10 +31,12 @@ static const char *TAG = "BATT";
 #define FEAT_UNIFIED_BATTERY 0x1004
 
 #define MS 1000LL
-#define REPLY_TIMEOUT_MS 500
+#define REPLY_TIMEOUT_MS 200 // the mouse answers within about 10 ms
 #define FIRST_QUERY_US (10 * 1000 * MS)
 #define QUERY_EVERY_US (60 * 60 * 1000 * MS)
 #define RETRY_US (5 * 1000 * MS)    // the mouse was asleep: try again at its next movement
+#define RETRY_MAX_US (5 * 60 * 1000 * MS) // doubles up to this: each try stops reading the keyboard interface
+#define REFRESH_US (5 * 1000 * MS)  // see refresh()
 #define ACTIVE_US (2 * 1000 * MS)   // the mouse counts as awake this long after a report
 #define REOPEN_US (1000 * MS)
 #define OPEN_GIVE_UP_US (10 * 1000 * MS) // the receiver left before it could be opened
@@ -75,7 +78,7 @@ static QueueHandle_t s_msgs, s_found;
 static volatile int s_percent = -1;
 static volatile uint32_t s_active_ms; // 32 bits: written by another task in one step
 static volatile bool s_active_seen;
-static int64_t s_next_query;
+static int64_t s_next_query, s_retry_us = RETRY_US, s_refresh_at;
 static uint8_t s_feat_index; // index of the battery feature in the mouse, 0 = not found yet
 static uint16_t s_feat_id;
 static bool s_unsupported;
@@ -168,8 +171,16 @@ static void in_done(usb_transfer_t *xfer)
 
 static bool start_reading(pipe_t *p)
 {
+    if (p->busy) {
+        p->on = true; // still in flight: in_done goes on, or battery_task starts it again
+        return true;
+    }
     if (p->need_clear) {
-        usb_host_endpoint_clear(s_dev, p->ep);
+        usb_host_endpoint_halt(s_dev, p->ep); // no effect if the error halted it already
+        usb_host_endpoint_flush(s_dev, p->ep);
+        if (usb_host_endpoint_clear(s_dev, p->ep) != ESP_OK) {
+            return false; // tried again later
+        }
         p->need_clear = false;
     }
     p->xfer->device_handle = s_dev;
@@ -179,7 +190,11 @@ static bool start_reading(pipe_t *p)
     p->xfer->num_bytes = p->mps;
     p->xfer->timeout_ms = 0;
     p->on = true;
-    p->busy = usb_host_transfer_submit(p->xfer) == ESP_OK;
+    p->busy = true; // before submitting: in_done clears it
+    if (usb_host_transfer_submit(p->xfer) != ESP_OK) {
+        p->busy = false;
+        p->need_clear = true;
+    }
     return p->busy;
 }
 
@@ -288,6 +303,7 @@ static bool open_device(void)
     s_feat_index = 0;
     s_unsupported = false;
     s_next_query = esp_timer_get_time() + FIRST_QUERY_US;
+    s_retry_us = RETRY_US;
     ESP_LOGI(TAG, "Receiver at addr %u: reading if %u, HID++ on if %u", s_addr, s_kb.iface, s_pp.iface);
     return true;
 }
@@ -416,6 +432,15 @@ static bool session(void)
     return ok;
 }
 
+// This interface is always silent, so a transfer that will never finish looks like a normal one.
+// Starting it again now and then keeps the mouse going; if the USB controller does not react
+// at all, this never returns and the watchdog restarts the board.
+static void refresh(void)
+{
+    stop_reading(&s_kb);
+    start_reading(&s_kb);
+}
+
 // ---------------------------------------------------------------- task
 
 static void client_event(const usb_host_client_event_msg_t *msg, void *arg)
@@ -448,7 +473,9 @@ static void battery_task(void *arg)
 {
     int64_t open_at = 0;
     found_t f;
+    health_watch_task();
     while (true) {
+        health_alive();
         pump(20);
         while (xQueueReceive(s_found, &f, 0)) {
             handle_found(&f);
@@ -470,7 +497,13 @@ static void battery_task(void *arg)
         }
         const uint32_t now_ms = now / MS;
         if (!s_unsupported && now >= s_next_query && s_active_seen && now_ms - s_active_ms < ACTIVE_US / MS) {
-            s_next_query = now + (session() ? QUERY_EVERY_US : RETRY_US);
+            const bool ok = session();
+            s_next_query = now + (ok ? QUERY_EVERY_US : s_retry_us);
+            s_retry_us = ok ? RETRY_US : s_retry_us * 2 > RETRY_MAX_US ? RETRY_MAX_US : s_retry_us * 2;
+        }
+        if (s_kb.busy && now >= s_refresh_at) {
+            s_refresh_at = now + REFRESH_US;
+            refresh();
         }
         // The keyboard interface must always be read, or the mouse stops.
         if (!s_kb.busy && now >= s_kb.retry_at) {

@@ -33,5 +33,12 @@ CONFIG_BT_NIMBLE_SVC_GAP_PPCP_SUPERVISION_TMO=400
 # NimBLE logs two lines per notification at INFO, more than the 115200 baud console can carry
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 
+# More buffers for BLE reports (12 by default, shared by all connections)
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=24
+
+# A stuck task restarts the board instead of only being logged (health.c)
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+
 # 1 ms tick, for mouse timing
 CONFIG_FREERTOS_HZ=1000

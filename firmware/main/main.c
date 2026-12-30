@@ -1,6 +1,7 @@
 // USB receivers -> BLE keyboard + mouse for several PCs.
 #include "nvs_flash.h"
 #include "ble_hid.h"
+#include "health.h"
 #include "router.h"
 #include "slots.h"
 #include "switcher.h"
@@ -17,6 +18,7 @@ void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    health_start();
     slots_load();
     switcher_start();
     router_start();

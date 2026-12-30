@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -11,9 +12,9 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "ble_hid.h"
 #include "config.h"
+#include "health.h"
 #include "hid_gatt.h"
 #include "router.h"
 #include "slots.h"
@@ -31,6 +32,11 @@ void ble_store_config_init(void);
 #define UNSECURED_TIMEOUT_US (5 * 1000 * 1000)
 #define PASSKEY_AFTERMATH_US (3 * 1000 * 1000)  // keys typed right after the PIN stay in the device
 #define PASSKEY_DIGITS 6
+// Nothing leaves for a PC although it stays connected: longer than the 4 s after which a PC out
+// of range is disconnected anyway.
+#define STALL_US (5 * 1000 * 1000)
+#define STALL_AGAIN_US (120 * 1000 * 1000)     // stalled again this soon: restart the board
+#define DROP_TIMEOUT_US (10 * 1000 * 1000)     // a stalled connection must be closed by then
 
 // Report notifications each PC asked for (CCCD).
 #define SUB_KEYBOARD 1
@@ -43,6 +49,7 @@ _Static_assert(MAX_HOSTS < MAX_CONNS, "one connection must stay reserved for pai
 // only read the 32-bit fields, and notify() checks the connection again inside NimBLE.
 typedef struct {
     volatile uint16_t handle;
+    volatile uint32_t serial;   // never reused, unlike the handle
     volatile int slot;
     volatile bool secure;
     volatile uint8_t subs;      // SUB_*
@@ -52,6 +59,7 @@ typedef struct {
     volatile uint32_t interval_us;
     uint16_t latency;
     int64_t since;
+    int64_t drop_at;            // closed because it stalled, 0 = no
 } conn_t;
 
 static conn_t s_conns[MAX_CONNS];
@@ -68,9 +76,22 @@ static int64_t s_passkey_ended;
 static uint32_t s_passkey;
 static int s_passkey_digits;
 
-// advertise() is called from the NimBLE host task, the USB input task and the ui task.
-static SemaphoreHandle_t s_adv_lock;
-static struct ble_npl_event s_tick_event;
+// Work handed over to the NimBLE host task: other tasks must not wait for the BLE controller.
+static struct ble_npl_event s_tick_event, s_adv_event, s_stall_event;
+static esp_task_wdt_user_handle_t s_watchdog;
+
+// Whether reports really leave (router_tx only). NimBLE may accept or refuse them forever on a
+// connection that looks fine, and only a new connection helps then.
+static struct {
+    uint32_t serial;        // the connection this is about
+    int64_t failing_since;  // every report refused since then, 0 = the last one was accepted
+    int64_t waiting_since;  // the controller has not finished any packet since then, 0 = none waits
+    int64_t checked;
+    int waiting;
+} s_tx;
+static volatile uint32_t s_stalled_serial;
+static volatile int s_tx_error;                   // last error of a refused report
+static volatile uint32_t s_tx_refused, s_stalls;  // for the health log
 
 static int gap_event(struct ble_gap_event *event, void *arg);
 
@@ -123,7 +144,8 @@ static int count_conns(bool secure_only)
     return n;
 }
 
-static void advertise_locked(void)
+// NimBLE host task only, like restart_advertising.
+static void advertise(void)
 {
     const bool pairing = s_pair_slot >= 0;
     // Outside pairing mode, a connection that has not encrypted yet (a stranger) does not keep
@@ -159,20 +181,11 @@ static void advertise_locked(void)
     }
 }
 
-static void advertise(void)
-{
-    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
-    advertise_locked();
-    xSemaphoreGive(s_adv_lock);
-}
-
 // Pairing mode changes how the device advertises.
-static void restart_advertising(void)
+static void restart_advertising(struct ble_npl_event *ev)
 {
-    xSemaphoreTake(s_adv_lock, portMAX_DELAY);
     ble_gap_adv_stop();
-    advertise_locked();
-    xSemaphoreGive(s_adv_lock);
+    advertise();
 }
 
 #define ITVL_BEST 6  // x 1.25 ms = 7.5 ms
@@ -300,6 +313,22 @@ static void stash_finish(uint16_t conn, bool restore)
 
 // ----------------------------------------------------------------
 
+// The connection can carry reports from now on.
+static void on_ready(conn_t *c)
+{
+    // The PC may be back before its old connection has timed out here (Windows gives up after
+    // 2 s, this side after 4 s). Reports must not go to the dead one.
+    for (int i = 0; i < MAX_CONNS; i++) {
+        conn_t *old = &s_conns[i];
+        if (old != c && old->handle != BLE_HS_CONN_HANDLE_NONE && old->slot == c->slot) {
+            old->slot = -1;
+            reject(old->handle, "replaced by a newer one");
+        }
+    }
+    c->params_tries = 0;
+    c->params_at = esp_timer_get_time() + 1000 * 1000; // once the PC has finished its setup
+}
+
 static void on_encrypted(conn_t *c)
 {
     struct ble_gap_conn_desc desc;
@@ -333,6 +362,9 @@ static void on_encrypted(conn_t *c)
     c->slot = slot;
     c->secure = true;
     ESP_LOGI(TAG, "Slot %d: encrypted", slot + 1);
+    if (is_ready(c)) {
+        on_ready(c);
+    }
     notify_changed(c);
 }
 
@@ -354,6 +386,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 reject(event->connect.conn_handle, "too many connections");
                 break;
             }
+            static uint32_t serial;
+            c->serial = ++serial;
             c->since = esp_timer_get_time();
             c->handle = event->connect.conn_handle;
             update_interval(c);
@@ -365,6 +399,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         c = find_conn(event->disconnect.conn.conn_handle);
         if (c) {
             ESP_LOGW(TAG, "Slot %d: disconnected, reason 0x%x", c->slot + 1, event->disconnect.reason);
+            if (c->slot >= 0) {
+                health_record(INCIDENT_BLE_LOST, (c->slot + 1) << 16 | (event->disconnect.reason & 0xFFFF));
+            }
             end_passkey(c->handle);
             stash_finish(c->handle, true); // still there: the new pairing did not finish
             clear_conn(c);
@@ -405,11 +442,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             c->subs = event->subscribe.cur_notify ? c->subs | bit : c->subs & ~bit;
         }
         if (c && bit == SUB_KEYBOARD) { // the keyboard report decides when the PC is ready
-            notify_changed(c);
             if (is_ready(c)) {
-                c->params_tries = 0;
-                c->params_at = esp_timer_get_time() + 1000 * 1000; // once the PC has finished its setup
+                on_ready(c);
             }
+            notify_changed(c);
         }
         break;
     }
@@ -457,6 +493,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 // Runs in the NimBLE host task, the only one that changes s_conns.
 static void tick(struct ble_npl_event *ev)
 {
+    if (!s_watchdog) {
+        ESP_ERROR_CHECK(esp_task_wdt_add_user("nimble", &s_watchdog));
+    }
+    esp_task_wdt_reset_user(s_watchdog);
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_state_lock);
     const int64_t deadline = s_pair_deadline;
@@ -480,7 +520,31 @@ static void tick(struct ble_npl_event *ev)
             c->since = now;
             reject(c->handle, "not encrypted");
         }
+        if (c->drop_at && now - c->drop_at > DROP_TIMEOUT_US) {
+            health_restart(RESTART_BLE_STUCK);
+        }
     }
+}
+
+// Closes the connection router_tx found stalled; the PC connects again by itself.
+static void on_stalled(struct ble_npl_event *ev)
+{
+    static int64_t last;
+    conn_t *c = NULL;
+    for (int i = 0; i < MAX_CONNS && !c; i++) {
+        c = s_conns[i].handle != BLE_HS_CONN_HANDLE_NONE && s_conns[i].serial == s_stalled_serial ? &s_conns[i] : NULL;
+    }
+    if (!c || c->drop_at) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    s_stalls++;
+    health_record(INCIDENT_BLE_STALL, (c->slot + 1) << 16 | (s_tx_error & 0xFFFF));
+    if (last && now - last < STALL_AGAIN_US) {
+        health_restart(RESTART_BLE_AGAIN); // a new connection did not help
+    }
+    last = c->drop_at = now;
+    reject(c->handle, "stalled, the PC has to connect again");
 }
 
 void ble_hid_tick(void)
@@ -496,13 +560,14 @@ void ble_hid_pairing_start(int slot)
     portEXIT_CRITICAL(&s_state_lock);
     s_pair_slot = slot;
     ESP_LOGI(TAG, "Pairing started for slot %d", slot + 1);
-    restart_advertising();
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_adv_event); // called from usb_input
 }
 
+// NimBLE host task only.
 void ble_hid_pairing_stop(void)
 {
     s_pair_slot = -1;
-    restart_advertising();
+    restart_advertising(NULL);
 }
 
 int ble_hid_pairing_slot(void)
@@ -587,10 +652,46 @@ bool ble_hid_slot_ready(int slot)
     return slot >= 0 && find_slot(slot) != NULL;
 }
 
+static void track_connection(uint32_t serial)
+{
+    if (s_tx.serial != serial) {
+        memset(&s_tx, 0, sizeof(s_tx));
+        s_tx.serial = serial;
+    }
+}
+
+static void check_stall(int64_t *since, int64_t now)
+{
+    if (*since == 0) {
+        *since = now;
+    } else if (now - *since > STALL_US) {
+        *since = now;
+        s_stalled_serial = s_tx.serial;
+        ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_stall_event);
+    }
+}
+
+// Called by router_tx about every millisecond while mouse movement waits.
 int ble_hid_outstanding(int slot)
 {
     const conn_t *c = find_slot(slot);
-    return c ? ble_flow_outstanding(c->handle) : -1;
+    const uint32_t serial = c ? c->serial : 0;
+    const uint16_t handle = c ? c->handle : BLE_HS_CONN_HANDLE_NONE;
+    if (handle == BLE_HS_CONN_HANDLE_NONE) {
+        return -1;
+    }
+    const int n = ble_flow_outstanding(handle);
+    const int64_t now = esp_timer_get_time();
+    track_connection(serial);
+    if (n <= 0 || n < s_tx.waiting || now - s_tx.checked > 100 * 1000) {
+        s_tx.waiting_since = 0; // progress, or not watched for a while
+    }
+    s_tx.waiting = n;
+    s_tx.checked = now;
+    if (n > 0) {
+        check_stall(&s_tx.waiting_since, now);
+    }
+    return n;
 }
 
 uint32_t ble_hid_interval_us(int slot)
@@ -604,17 +705,32 @@ uint32_t ble_hid_interval_us(int slot)
 static bool notify(int slot, uint16_t attr, const void *data, uint16_t len)
 {
     const conn_t *c = find_slot(slot);
+    const uint32_t serial = c ? c->serial : 0;
     const uint16_t handle = c ? c->handle : BLE_HS_CONN_HANDLE_NONE;
     if (c && !(c->subs & sub_bit(attr))) {
         return true; // the PC did not ask for this report: nothing to send
     }
-    struct ble_gap_conn_desc desc;
-    if (handle == BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_find(handle, &desc) != 0
-            || !desc.sec_state.authenticated || slots_find(&desc.peer_id_addr) != slot) {
+    if (handle == BLE_HS_CONN_HANDLE_NONE) {
         return false;
     }
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
-    return om && ble_gatts_notify_custom(handle, attr, om) == 0;
+    struct ble_gap_conn_desc desc;
+    int rc = ble_gap_conn_find(handle, &desc);
+    if (rc == 0 && (!desc.sec_state.authenticated || slots_find(&desc.peer_id_addr) != slot)) {
+        rc = BLE_HS_EAUTHEN;
+    }
+    if (rc == 0) {
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+        rc = om ? ble_gatts_notify_custom(handle, attr, om) : BLE_HS_ENOMEM;
+    }
+    track_connection(serial);
+    if (rc == 0) {
+        s_tx.failing_since = 0;
+        return true;
+    }
+    s_tx_error = rc;
+    s_tx_refused++;
+    check_stall(&s_tx.failing_since, esp_timer_get_time());
+    return false;
 }
 
 bool ble_hid_send_keyboard(int slot, const uint8_t report[8])
@@ -692,10 +808,10 @@ void ble_hid_start(void)
         clear_conn(&s_conns[i]);
     }
     s_passkey_ended = -PASSKEY_AFTERMATH_US;
-    s_adv_lock = xSemaphoreCreateMutex();
-    assert(s_adv_lock);
     ESP_ERROR_CHECK(nimble_port_init());
     ble_npl_event_init(&s_tick_event, tick, NULL);
+    ble_npl_event_init(&s_adv_event, restart_advertising, NULL);
+    ble_npl_event_init(&s_stall_event, on_stalled, NULL);
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
@@ -731,5 +847,6 @@ void ble_hid_log_health(void)
             n = n + w < sizeof(line) ? n + w : sizeof(line) - 1;
         }
     }
-    ESP_LOGI(TAG, "health: connections%s", n ? line : " none");
+    ESP_LOGI(TAG, "health: connections%s, reports refused %u (last error %d), stalls %u", n ? line : " none",
+             (unsigned)s_tx_refused, s_tx_error, (unsigned)s_stalls);
 }

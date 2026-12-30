@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "ble_hid.h"
 #include "config.h"
+#include "health.h"
 #include "router.h"
 #include "switcher.h"
 #include "ui.h"
@@ -306,9 +307,13 @@ static bool interrupted(int slot)
     return s_want != slot || s_release_request;
 }
 
-static bool wait_to_resend(int slot, int *tries)
+// since: when the first attempt began. A clock, not a count of attempts: NimBLE itself may hold
+// one attempt for 2 s.
+static bool wait_to_resend(int slot, int64_t since)
 {
-    if (!ble_hid_slot_ready(slot) || interrupted(slot) || ++*tries > SEND_MAX_WAIT_MS / SEND_RETRY_MS) {
+    health_alive(); // the attempt returned; ble_hid.c deals with a link where all of them fail
+    if (!ble_hid_slot_ready(slot) || interrupted(slot)
+            || esp_timer_get_time() - since > SEND_MAX_WAIT_MS * 1000) {
         return false;
     }
     vTaskDelay(pdMS_TO_TICKS(SEND_RETRY_MS));
@@ -319,9 +324,9 @@ static bool wait_to_resend(int slot, int *tries)
 // so no key stays held there. After a switch, release_all has done that already.
 static void send_keyboard(int slot, const uint8_t *report)
 {
-    int tries = 0;
+    const int64_t since = esp_timer_get_time();
     while (!ble_hid_send_keyboard(slot, report)) {
-        if (!wait_to_resend(slot, &tries)) {
+        if (!wait_to_resend(slot, since)) {
             s_resync = true;
             return;
         }
@@ -330,9 +335,9 @@ static void send_keyboard(int slot, const uint8_t *report)
 
 static void send_consumer(int slot, uint16_t usage)
 {
-    int tries = 0;
+    const int64_t since = esp_timer_get_time();
     while (!ble_hid_send_consumer(slot, usage)) {
-        if (!wait_to_resend(slot, &tries)) {
+        if (!wait_to_resend(slot, since)) {
             s_resync = true;
             return;
         }
@@ -364,6 +369,18 @@ static void release_all(int slot)
     for (int tries = 0; tries < 20 && ble_hid_slot_ready(slot) && !ble_hid_send_consumer(slot, 0); tries++) {
         vTaskDelay(pdMS_TO_TICKS(2));
     }
+}
+
+// A mouse report that could not be sent: its movement is dropped, but the PC must still learn
+// which buttons are held, or one stays pressed there. Newer reports waiting say it themselves.
+static void send_buttons_again(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (s_count == 0) {
+        s_ring[s_head] = (mouse_event_t) {.buttons = s_buttons};
+        s_count = 1;
+    }
+    portEXIT_CRITICAL(&s_lock);
 }
 
 // Only one mouse report waits at the radio. The next one leaves just before the PC listens,
@@ -410,9 +427,11 @@ static volatile uint32_t s_tx_loops, s_sent_keys, s_sent_mouse; // for the healt
 
 static void tx_task(void *arg)
 {
+    health_watch_task();
     while (true) {
+        health_alive();
         s_tx_loops++;
-        ulTaskNotifyTake(pdTRUE, s_count || s_resync ? 1 : portMAX_DELAY); // resync: a send failed
+        ulTaskNotifyTake(pdTRUE, s_count || s_resync ? 1 : pdMS_TO_TICKS(1000)); // resync: a send failed
         if (s_want != s_target) {
             switch_target(s_want);
         }
@@ -453,9 +472,12 @@ static void tx_task(void *arg)
         ble_mouse_report_t report;
         if (!interrupted(slot) && s_count && mouse_time(slot) && pop_mouse(&report)) {
             s_sent_mouse++;
-            int tries = 0;
-            while (!ble_hid_send_mouse(slot, &report) && wait_to_resend(slot, &tries)) {
-                // movement that cannot leave in time is dropped
+            const int64_t since = esp_timer_get_time();
+            while (!ble_hid_send_mouse(slot, &report)) {
+                if (!wait_to_resend(slot, since)) {
+                    send_buttons_again();
+                    break;
+                }
             }
             s_radio_busy = 1;
         }
