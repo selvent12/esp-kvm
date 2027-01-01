@@ -99,28 +99,31 @@ The device name, colors, LED brightness, number of computers and button timings 
 - **The computer was removed and will not pair again.** Start pairing mode, then add the device again. It keeps its old slot. If the new pairing is not finished, the old pairing stays valid.
 - **The active computer sleeps, but input does not move to another one.** Some laptops stay connected over Bluetooth while asleep. Switch with the keyboard shortcut.
 - **The mouse stutters.** Move the board closer to the computer and away from USB 3.0 ports and hubs, which can interfere with 2.4 GHz radio.
-- **Keyboard and mouse stop, then come back by themselves after a few seconds.** The firmware noticed that input had stopped flowing and recovered. To see what happened, connect **COM** to a computer and run `idf.py monitor`: at every start, the lines with `history:` list the last 24 incidents, which are kept without power.
+- **Keyboard and mouse stop and do not come back, and the LED looks normal.** This is a known problem up to v1.0.2. [Update to v1.0.3 or newer](https://github.com/selvent12/esp-kvm/releases/latest); [what caused it](docs/usb-freeze.md).
+- **Keyboard and mouse stop, then come back by themselves after a few seconds.** The firmware noticed that input had stopped flowing and recovered. To see what happened, connect **COM** to a computer and run `idf.py monitor`: at every start, the lines with `history:` list the last 24 incidents, and the lines with `crash:` show where in the code the last 4 crashes happened. Both are kept without power and contain nothing that was typed.
 - **Pairing fails on an old computer.** ESP-KVM requires Bluetooth LE Secure Connections (Bluetooth 4.2 or newer, Windows 10 or newer).
 - **The mouse is less smooth on a newly added computer.** Turn that computer's Bluetooth off and on once. Windows applies the faster 7.5 ms interval the next time it connects.
 
 ## How it works
 
 - **USB:** the firmware parses each receiver's HID report descriptor instead of assuming a fixed format. Vendor-specific interfaces stay closed to save USB channels.
+- **USB freeze guard:** the ESP32-S3 USB controller can stop completely if a channel is started exactly on the boundary between two 1 ms frames. The firmware waits until the boundary has passed. See [The USB freeze, and how v1.0.3 prevents it](docs/usb-freeze.md).
 - **Battery:** the hub and the two receivers use all 8 USB channels. The mouse receiver's keyboard interface carries nothing but must be read, or the mouse stops. So the firmware reads it with its own USB client, and once an hour lends its channel to the receiver's Logitech HID++ interface for about 10 ms to ask the mouse for its battery level.
 - **Mouse:** movement from a 1000 Hz mouse is added up and sent once per Bluetooth connection interval, just before the computer listens. No movement is lost, and reports do not queue up.
 - **Switching:** all keys and buttons are released on the old computer first, so nothing stays stuck. Switching shortcuts are not typed on any computer.
-- **Recovery:** if reports stop leaving for 5 seconds on a connection that looks fine, that connection is closed and the computer connects again. USB reading is started again after errors, and every 5 seconds while a device is silent. If that does not help, or a task is stuck for 10 seconds, the board restarts.
+- **Recovery:** if reports stop leaving for 5 seconds on a connection that looks fine, that connection is closed and the computer connects again. USB reading is started again after errors. While no input comes, the hub and the receivers are asked every half second whether they still answer. If they do not, if the above does not help, or a task is stuck for 10 seconds, the board restarts.
 - **Security:** new computers are accepted only in pairing mode, only with a PIN and only with Bluetooth LE Secure Connections. Outside pairing mode, a connection that does not encrypt within 5 seconds is dropped. Everything but the device information, battery level included, can only be read by a paired computer. Input goes only to the active computer and is never logged; the PIN and anything typed right after it stay in the device.
 
 ## Tests
 
-These run on a computer, without the board. `test_router` and `test_usb_input` run the firmware's own files against a simulated Bluetooth link and USB driver.
+These run on a computer, without the board. `test_router`, `test_usb_input` and `test_usb_watch` run the firmware's own files against a simulated Bluetooth link and USB driver.
 
 ```sh
 cd firmware/test
 gcc -std=c11 -Wall -Wextra -I../main test_hid_parser.c ../main/hid_parser.c -o test_hid_parser && ./test_hid_parser
 gcc -std=c11 -Istubs -I../main test_router.c -o test_router && ./test_router
 gcc -std=c11 -Istubs -I../main test_usb_input.c -o test_usb_input && ./test_usb_input
+gcc -std=c11 -Istubs -I../main test_usb_watch.c -o test_usb_watch && ./test_usb_watch
 ```
 
 ## License

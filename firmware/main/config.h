@@ -9,6 +9,9 @@
 // Receivers expected in the hub; if one is missing the LED flashes yellow
 #define EXPECTED_RECEIVERS 2
 
+// Everything that uses the USB driver runs on this core, its interrupt included. Bluetooth has core 0.
+#define USB_CORE 1
+
 // Receiver whose device reports its battery level (Logitech Lightspeed, G305).
 // battery.c reads its keyboard interface and shares that USB channel with HID++. 0 = off.
 #define LOGITECH_VID 0x046D

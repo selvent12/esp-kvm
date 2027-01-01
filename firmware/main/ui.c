@@ -15,7 +15,9 @@
 #include "slots.h"
 #include "switcher.h"
 #include "ui.h"
+#include "usb_guard.h"
 #include "usb_input.h"
+#include "usb_watch.h"
 
 static const char *TAG = "UI";
 
@@ -169,6 +171,8 @@ static void log_health(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     usb_input_log_health();
+    usb_watch_log_health();
+    usb_guard_log_health();
     router_log_health();
     ble_hid_log_health();
     battery_log_health();

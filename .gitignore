@@ -8,3 +8,5 @@
 /firmware/test/test_router.exe
 /firmware/test/test_usb_input
 /firmware/test/test_usb_input.exe
+/firmware/test/test_usb_watch
+/firmware/test/test_usb_watch.exe

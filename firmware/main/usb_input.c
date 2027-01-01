@@ -14,6 +14,7 @@
 #include "hid_parser.h"
 #include "router.h"
 #include "usb_input.h"
+#include "usb_watch.h"
 
 static const char *TAG_USB = "USBH";
 
@@ -34,9 +35,8 @@ typedef struct {
     bool worked;           // has sent reports
     volatile int errors;   // since it last worked
     int64_t failing_since;
-    int64_t last_us;       // last report, or last start
     int64_t retry_at;
-    int64_t refreshed_at;
+    int64_t started_at;
 } iface_ctx_t;
 
 // What the HID driver task hands over to input_task.
@@ -53,10 +53,7 @@ typedef struct {
     uint8_t data[64];
 } usb_msg_t;
 
-// A silent interface is started again this often. With nothing typed or moved, a transfer that
-// will never finish (esp-idf issue #14996) looks the same as an idle one.
-#define REFRESH_US (5 * 1000 * 1000)
-#define REVIVED_US (30 * 1000)            // a report this soon after that: it had been stuck
+#define RECOVERED_US (5 * 1000 * 1000) // reading this long without a new error, even if silent
 #define RETRY_MAX_MS 1000
 #define FAILING_RESTART_US (15 * 1000 * 1000)
 #define ERRORS_SHOWN 3 // from here on the LED shows the receiver as missing
@@ -67,7 +64,7 @@ static QueueHandle_t s_new_ifaces;
 static QueueHandle_t s_msgs;
 static volatile uint32_t s_dropped;
 static volatile uint32_t s_reports[ROUTER_MAX_SOURCES]; // for the health log
-static volatile uint32_t s_errors, s_revived;            // for the health log
+static volatile uint32_t s_errors;                       // for the health log
 
 static void post(iface_ctx_t *ctx, msg_kind_t kind)
 {
@@ -116,29 +113,26 @@ static int64_t retry_delay_us(const iface_ctx_t *ctx)
     return (ms < RETRY_MAX_MS ? ms : RETRY_MAX_MS) * 1000;
 }
 
-// Keeps one interface reading: after an error, after the driver could not ask for the next
-// report (it does not say so), and after a transfer got stuck in the USB controller. Stopping
-// and starting take two steps, because the driver must see the cancelled transfer in between.
+// Starts reading again after an error, in two steps, because the driver must see the cancelled
+// transfer in between. Only after an error: the endpoint is halted then. Stopping a transfer in
+// flight makes the USB driver wait for the controller without a limit, and if the transfer fails
+// at that moment, it waits forever (_pipe_cmd_halt in hcd_dwc.c, ESP-IDF 5.5.6).
 static void service_iface(iface_ctx_t *ctx, int64_t now)
 {
     if (ctx->stopped) {
         if (now < ctx->retry_at) {
-            return;
-        }
-        const esp_err_t err = hid_host_device_start(ctx->dev);
-        if (err != ESP_OK) {
+            // not yet
+        } else if (hid_host_device_start(ctx->dev) != ESP_OK) {
             on_error(ctx, now);
             stop_reading(ctx, now + retry_delay_us(ctx));
-            return;
+        } else {
+            ctx->stopped = ctx->failed = false;
+            ctx->started_at = now;
         }
-        ctx->refreshed_at = ctx->failed || ctx->errors ? 0 : now;
-        ctx->stopped = ctx->failed = false;
-        ctx->last_us = now;
     } else if (ctx->failed) {
         stop_reading(ctx, now + retry_delay_us(ctx));
-    } else if (now - ctx->last_us > REFRESH_US) {
-        ctx->errors = 0; // silent, but without errors
-        stop_reading(ctx, now);
+    } else if (ctx->errors && now - ctx->started_at > RECOVERED_US) {
+        ctx->errors = 0;
     }
     if (ctx->errors && ctx->worked && now - ctx->failing_since > FAILING_RESTART_US) {
         health_restart(RESTART_USB); // only once: after it, worked is false until a report comes
@@ -173,13 +167,6 @@ static void iface_event_cb(hid_host_device_handle_t dev, const hid_host_interfac
         usb_msg_t msg = {.src = ctx - s_ifaces, .kind = MSG_REPORT};
         size_t len = 0;
         if (hid_host_device_get_raw_input_report_data(dev, msg.data, sizeof(msg.data), &len) == ESP_OK) {
-            const int64_t now = esp_timer_get_time();
-            if (ctx->refreshed_at && now - ctx->refreshed_at < REVIVED_US) {
-                s_revived++;
-                health_record(INCIDENT_USB_REVIVED, iface_id(ctx));
-            }
-            ctx->refreshed_at = 0;
-            ctx->last_us = now;
             ctx->worked = true;
             msg.len = len;
             ctx->errors = 0;
@@ -321,7 +308,6 @@ static void open_iface(hid_host_device_handle_t dev)
         // Report only on change. Optional in the HID spec, so an error does not matter.
         hid_class_request_set_idle(dev, 0, 0);
         err = hid_host_device_start(dev);
-        ctx->last_us = esp_timer_get_time();
         ESP_LOGI(TAG_USB, "  start: %s", esp_err_to_name(err));
         if (err != ESP_OK) {
             ctx->failed = true; // hid_task tries again
@@ -385,9 +371,10 @@ void usb_input_start(void)
     // Same priority as the HID driver task; the pairing PIN is processed here.
     xTaskCreate(input_task, "usb_input", 8192, NULL, 9, NULL);
 
-    xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 10, NULL, 0);
+    xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, xTaskGetCurrentTaskHandle(), 10, NULL, USB_CORE);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     battery_start(); // a USB Host client: needs the library installed
+    usb_watch_start();
 
     const hid_host_driver_config_t cfg = {
         .create_background_task = false, // hid_task
@@ -396,8 +383,8 @@ void usb_input_start(void)
     ESP_ERROR_CHECK(hid_host_install(&cfg));
     // Same core as hid_task and above it: when a receiver leaves while open_iface waits for its
     // reply, open_iface must be done with the driver's device before hid_task frees it.
-    xTaskCreatePinnedToCore(open_task, "usb_open", 4096, NULL, 10, NULL, 0);
-    xTaskCreatePinnedToCore(hid_task, "usb_hid", 5120, NULL, 9, NULL, 0);
+    xTaskCreatePinnedToCore(open_task, "usb_open", 4096, NULL, 10, NULL, USB_CORE);
+    xTaskCreatePinnedToCore(hid_task, "usb_hid", 5120, NULL, 9, NULL, USB_CORE);
     ESP_LOGI(TAG_USB, "USB Host started, waiting for the hub and receivers");
 }
 
@@ -417,6 +404,15 @@ bool usb_input_ok(void)
     return receivers >= EXPECTED_RECEIVERS;
 }
 
+uint32_t usb_input_reports(void)
+{
+    uint32_t sum = 0;
+    for (int i = 0; i < ROUTER_MAX_SOURCES; i++) {
+        sum += s_reports[i];
+    }
+    return sum;
+}
+
 void usb_input_log_health(void)
 {
     static uint32_t last[ROUTER_MAX_SOURCES];
@@ -434,6 +430,6 @@ void usb_input_log_health(void)
         }
         last[i] = now;
     }
-    ESP_LOGI(TAG_USB, "health: reports/10s%s, queue %u, errors %u, revived %u", n ? line : " none",
-             (unsigned)uxQueueMessagesWaiting(s_msgs), (unsigned)s_errors, (unsigned)s_revived);
+    ESP_LOGI(TAG_USB, "health: reports/10s%s, queue %u, errors %u", n ? line : " none",
+             (unsigned)uxQueueMessagesWaiting(s_msgs), (unsigned)s_errors);
 }

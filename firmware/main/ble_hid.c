@@ -494,7 +494,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 static void tick(struct ble_npl_event *ev)
 {
     if (!s_watchdog) {
-        ESP_ERROR_CHECK(esp_task_wdt_add_user("nimble", &s_watchdog));
+        s_watchdog = health_watch_user("nimble");
     }
     esp_task_wdt_reset_user(s_watchdog);
     const int64_t now = esp_timer_get_time();

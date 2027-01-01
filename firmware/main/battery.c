@@ -14,6 +14,7 @@
 #include "usb/usb_helpers.h"
 #include "usb/usb_host.h"
 #include "battery.h"
+#include "config.h"
 #include "health.h"
 #include "hid_gatt.h"
 
@@ -36,7 +37,6 @@ static const char *TAG = "BATT";
 #define QUERY_EVERY_US (60 * 60 * 1000 * MS)
 #define RETRY_US (5 * 1000 * MS)    // the mouse was asleep: try again at its next movement
 #define RETRY_MAX_US (5 * 60 * 1000 * MS) // doubles up to this: each try stops reading the keyboard interface
-#define REFRESH_US (5 * 1000 * MS)  // see refresh()
 #define ACTIVE_US (2 * 1000 * MS)   // the mouse counts as awake this long after a report
 #define REOPEN_US (1000 * MS)
 #define OPEN_GIVE_UP_US (10 * 1000 * MS) // the receiver left before it could be opened
@@ -78,7 +78,7 @@ static QueueHandle_t s_msgs, s_found;
 static volatile int s_percent = -1;
 static volatile uint32_t s_active_ms; // 32 bits: written by another task in one step
 static volatile bool s_active_seen;
-static int64_t s_next_query, s_retry_us = RETRY_US, s_refresh_at;
+static int64_t s_next_query, s_retry_us = RETRY_US;
 static uint8_t s_feat_index; // index of the battery feature in the mouse, 0 = not found yet
 static uint16_t s_feat_id;
 static bool s_unsupported;
@@ -432,15 +432,6 @@ static bool session(void)
     return ok;
 }
 
-// This interface is always silent, so a transfer that will never finish looks like a normal one.
-// Starting it again now and then keeps the mouse going; if the USB controller does not react
-// at all, this never returns and the watchdog restarts the board.
-static void refresh(void)
-{
-    stop_reading(&s_kb);
-    start_reading(&s_kb);
-}
-
 // ---------------------------------------------------------------- task
 
 static void client_event(const usb_host_client_event_msg_t *msg, void *arg)
@@ -501,10 +492,6 @@ static void battery_task(void *arg)
             s_next_query = now + (ok ? QUERY_EVERY_US : s_retry_us);
             s_retry_us = ok ? RETRY_US : s_retry_us * 2 > RETRY_MAX_US ? RETRY_MAX_US : s_retry_us * 2;
         }
-        if (s_kb.busy && now >= s_refresh_at) {
-            s_refresh_at = now + REFRESH_US;
-            refresh();
-        }
         // The keyboard interface must always be read, or the mouse stops.
         if (!s_kb.busy && now >= s_kb.retry_at) {
             if (!claim(&s_kb)) {
@@ -550,7 +537,8 @@ void battery_start(void)
     ESP_ERROR_CHECK(usb_host_transfer_alloc(XFER_SIZE, 0, &s_kb.xfer));
     ESP_ERROR_CHECK(usb_host_transfer_alloc(XFER_SIZE, 0, &s_pp.xfer));
     ESP_ERROR_CHECK(usb_host_transfer_alloc(XFER_SIZE, 0, &s_ctrl));
-    xTaskCreate(battery_task, "battery", 4096, NULL, 8, NULL);
+    // On the same core as usb_lib and below it, like usb_watch.
+    xTaskCreatePinnedToCore(battery_task, "battery", 4096, NULL, 8, NULL, USB_CORE);
 }
 
 void battery_log_health(void)

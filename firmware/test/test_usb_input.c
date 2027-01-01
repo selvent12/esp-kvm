@@ -8,10 +8,9 @@ bool notified;
 static int64_t until;
 static jmp_buf stopped;
 static enum { READY, ACTIVE } state;
-static bool in_flight, cancelled, stuck, closed;
+static bool in_flight, cancelled, closed, halted_in_flight;
 static int report_waiting, submit_failures, transfer_errors, descriptor_failures;
-static bool forget_resubmit;
-static int decoded, released, restarts, starts;
+static int decoded, released, restarts, starts, stops;
 static iface_cb_t cb;
 static void *cb_arg;
 static int device;
@@ -23,6 +22,7 @@ void health_alive(void) {}
 void health_record(incident_t kind, uint32_t value) { (void)kind; (void)value; }
 void health_restart(restart_why_t why) { (void)why; restarts++; longjmp(stopped, 1); }
 void battery_start(void) {}
+void usb_watch_start(void) {}
 void battery_receiver_found(uint8_t a, uint8_t i) { (void)a; (void)i; }
 void battery_hidpp_found(uint8_t a, uint8_t i) { (void)a; (void)i; }
 void battery_device_active(void) {}
@@ -44,8 +44,9 @@ esp_err_t hid_host_device_stop(hid_host_device_handle_t d)
 {
     (void)d;
     if (state != ACTIVE) return ESP_ERR_INVALID_STATE;
+    stops++;
+    halted_in_flight = halted_in_flight || in_flight;
     cancelled = in_flight; // still in flight until the next hid_host_handle_events
-    stuck = false;
     state = READY;
     return ESP_OK;
 }
@@ -62,19 +63,17 @@ esp_err_t hid_host_device_start(hid_host_device_handle_t d)
 }
 esp_err_t hid_host_handle_events(uint32_t ticks)
 {
-    clock_us += in_flight && !stuck && (report_waiting || transfer_errors) ? 1000 : ticks * 1000;
+    clock_us += in_flight && (report_waiting || transfer_errors) ? 1000 : ticks * 1000;
     if (clock_us >= until) longjmp(stopped, 1);
     if (cancelled) {
         in_flight = cancelled = false;
-    } else if (in_flight && !stuck && transfer_errors > 0) {
+    } else if (in_flight && transfer_errors > 0) {
         transfer_errors--;
         in_flight = false;
         cb(&device, HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR, cb_arg);
-    } else if (in_flight && !stuck && report_waiting) {
+    } else if (in_flight && report_waiting) {
         report_waiting--;
         cb(&device, HID_HOST_INTERFACE_EVENT_INPUT_REPORT, cb_arg);
-        in_flight = !forget_resubmit; // the driver ignores a failed resubmit
-        forget_resubmit = false;
     }
     return ESP_OK;
 }
@@ -105,36 +104,44 @@ int main(void)
     report_waiting = 3; run(100);
     CHECK(decoded == 3);
 
-    // Silent for a minute: started again every 5 s, nothing else happens.
-    starts = 0; run(60000);
-    CHECK(starts >= 10 && starts <= 12 && !released && !restarts && in_flight && s_errors == 0);
-
-    // A transfer that never finishes: back within about 5 s, and counted.
-    stuck = true; report_waiting = 2; decoded = 0; run(5200);
-    CHECK(decoded == 2 && s_revived == 1);
-
-    // The driver could not ask for the next report and did not say so.
-    forget_resubmit = true; report_waiting = 1; run(100);
-    CHECK(!in_flight);
-    decoded = 0; report_waiting = 1; run(5200);
+    // Silent for an hour: a transfer in flight is never stopped (that can hang the USB driver).
+    starts = stops = 0; run(3600000);
+    CHECK(!starts && !stops && !released && !restarts && in_flight && s_errors == 0);
+    report_waiting = 1; decoded = 0; run(100);
     CHECK(decoded == 1);
 
+    // One error, then nothing typed for a minute: reading again, and no restart of the board.
+    transfer_errors = 1; released = 0; run(60000);
+    CHECK(released == 1 && in_flight && !restarts && s_ifaces[0].errors == 0 && !halted_in_flight);
+    released = 0;
+
     // 20 errors in a row used to close the receiver for good.
-    const uint32_t revived = s_revived; // coming back after an error is not counted as that
     transfer_errors = 20; decoded = 0; run(14000);
     CHECK(released == 1 && !closed && !usb_input_ok());
     transfer_errors = 0; report_waiting = 1; run(1200);
-    CHECK(decoded == 1 && !restarts && s_ifaces[0].errors == 0 && s_revived == revived);
+    CHECK(decoded == 1 && !restarts && s_ifaces[0].errors == 0);
 
-    // Submitting fails a few times.
-    submit_failures = 3; run(8000);
+    // Submitting fails a few times after an error.
+    transfer_errors = 1; submit_failures = 3; run(8000);
     CHECK(in_flight && !restarts);
+
+    // Cannot even be started again: a restart too.
+    transfer_errors = 1; submit_failures = 1000000; run(14000);
+    CHECK(!restarts);
+    run(10000);
+    CHECK(restarts == 1);
+    restarts = submit_failures = 0;
+    s_ifaces[0].worked = false; // as after the restart, which did not happen here
+    run(8000);
+    report_waiting = 1; run(1000);
+    CHECK(in_flight && s_ifaces[0].errors == 0);
 
     // Failing for good: one restart; after it, a receiver that never worked does not cause more.
     transfer_errors = 1000000; run(30000);
     CHECK(restarts == 1);
     s_ifaces[0].worked = false; s_ifaces[0].stopped = true; run(60000);
     CHECK(restarts == 1);
+    CHECK(!halted_in_flight);
     puts("usb_input: ok");
     return 0;
 }
